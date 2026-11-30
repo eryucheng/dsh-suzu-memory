@@ -152,6 +152,7 @@ export function buildCanonicalStateEvidenceSnapshot({
   subjectRole,
   subjectKey,
   canonicalKey,
+  stateScopeKey,
   currentRepresentationLayer = "",
   subjectLabel,
   stateLabel,
@@ -268,6 +269,7 @@ export function buildCanonicalStateEvidenceSnapshot({
     canonicalKey: normalizedCanonicalKey,
     representationLayer: normalizedCurrentRepresentationLayer,
     stateFamily: normalizedStateFamily,
+    stateScopeKey,
     includePending: normalizedCurrentRepresentationLayer === "reported",
     includeHistorical: normalizedCurrentRepresentationLayer === "reported",
   });
@@ -311,6 +313,7 @@ export function buildCanonicalStateEvidenceSnapshot({
       subjectKey: normalizedSubjectKey,
       canonicalKey: normalizedCanonicalKey,
       currentRepresentationLayer: normalizedCurrentRepresentationLayer,
+      ...(stateScopeKey ? { stateScopeKey } : {}),
       world: fixedWorld,
       subjectLabel: clean(subjectLabel),
       stateLabel: clean(stateLabel),
@@ -360,21 +363,6 @@ export function buildCanonicalStateEvidenceSnapshot({
       silentlyTruncated: false,
     },
     synthesisEligibility: qualifiedDirectional.length ? "family-policy-required" : "evidence-only",
-    inputPolicy: {
-      targetIsFixedByCaller: true,
-      familyIsolationIsRequired: true,
-      allCurrentObservationsAreIncluded: !sourceView,
-      ...(sourceView ? { allEligibleCurrentObservationsAreIncluded: true } : {}),
-      excludedAndUnresolvedAreVisible: true,
-      evidenceGroupsAreNotVotes: true,
-      familyThresholdsAreNotApplied: true,
-      modelCannotWriteMemoryOrProposals: true,
-      currentStateLayerIsFixedByCaller: Boolean(normalizedCurrentRepresentationLayer),
-      requestBoundExplicitLane: requestLane ? {
-        requestId: requestLane.requestId,
-        observationIds: [...requestLane.observationIds].sort(),
-      } : null,
-    },
   };
   if (JSON.stringify(snapshot).length > charLimit) {
     throw new Error(`Canonical state review exceeds the complete ${charLimit}-character budget.`);

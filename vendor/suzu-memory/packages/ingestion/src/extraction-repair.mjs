@@ -1,46 +1,166 @@
-import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA, normalizeGeneratedLongTermExtraction, extractionEntityScope, resolveExtractionSpeaker,
-  parseGeneratedExtractionRepair, parseExtractionEntities } from '@suzu-memory/extraction';
-import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown } from '@suzu-memory/core';
+import { createExtractionEntityHintReader } from './extraction-entity-hints.mjs';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
+  inspectGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor, resolveExtractionSpeaker,
+  extractionRepairModelSchema, readExtractionRepairResponse, decodeExtractionRepairOutput,
+  parseExtractionRepairResultEnvelope, parseExtractionEntities, extractionOutputLanguage,
+  extractionContextLanguage, createExtractionPersonModel, collectExtractionActors, mapExtractionDraft,
+  RELATIONSHIP_JUDGMENT_GUIDANCE } from '@suzu-memory/extraction';
+import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown,
+  countModelTokens, fitModelRequestBatch, modelRequestTokenBudget, splitModelRequestItems, modelRequestFailureKind, resolveModelOutput, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION } from '@suzu-memory/core';
 
 const MAXIMUM_REPAIR_ATTEMPTS = 3;
 const clean = value => String(value ?? '').trim();
 
-function extractionRepairLanguageInstruction(messages = []) {
-  const references = messages.map(message => ({ ref: clean(message.memoryRef),
-    language: clean(message.sourceLanguage).toLowerCase() }))
-    .filter(item => item.ref && ['zh', 'en', 'mixed'].includes(item.language));
-  if (!references.length) return [];
-  return [
-    "Preserve each candidate's source language while repairing it.",
-    'If every sourceRef is zh, write title, content, and classification.label in Chinese. If every sourceRef is en, write them in English. Use mixed wording only when the direct sources are mixed.',
-    `Source-language map: ${references.map(item => `${item.ref}=${item.language}`).join(', ')}.`,
-  ];
+export async function requestExtractionOutput(generator, request) {
+  try {
+    const receipt = await generator(request);
+    return { generation: { ...receipt, output: resolveModelOutput(request, receipt) } };
+  } catch (error) {
+    if (!['MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT', 'MEMORY_OUTPUT_INVALID'].includes(error?.code)
+      || !Object.hasOwn(error, 'rawOutput')) throw error;
+    const { rawOutput, model, requestId, usage, durationMs, metadata } = error;
+    return { generation: { output: rawOutput, model, requestId, usage, durationMs, metadata }, decodeError: error };
+  }
 }
 
-function repairMessages(state) {
-  const byRef = new Map(state.messages.map(message => [message.memoryRef, message]));
-  const all = state.candidates.some(item => !Array.isArray(item.candidate?.sourceRefs)
-    || !item.candidate.sourceRefs.length || item.candidate.sourceRefs.some(ref => !byRef.has(ref)));
-  if (all) return state.messages;
-  const windows = new Set(state.candidates.flatMap(item => item.candidate.sourceRefs)
-    .map(ref => byRef.get(ref).archiveWindowId || ''));
-  return state.messages.filter(message => windows.has(message.archiveWindowId || ''));
+function memoryDraft(memories, entities) {
+  if (entities === undefined || (Array.isArray(entities) && !entities.length)) return { memories };
+  return { memories, entities };
 }
 
-function repairContextWindows(state, messages) {
-  const ids = new Set(messages.map(message => message.archiveWindowId || ''));
-  return (state.contextWindows || []).filter(window => ids.has(window.id));
+// Older saved tasks put the candidate directly on the task item.
+function repairCandidate(item) {
+  const evidenceSourceRefs = item.evidenceSourceRefs ?? item.candidate?.sourceRefs;
+  const stored = item.draft ?? (Object.hasOwn(item, 'rawOutput')
+    ? { rebuildFromEvidence: true }
+    : memoryDraft([item.candidate], item.entities));
+  const { rawOutput, partial, ...draft } = stored;
+  return {
+    index: item.index,
+    evidenceSourceRefs: Array.isArray(evidenceSourceRefs) ? evidenceSourceRefs : [],
+    draft: Object.hasOwn(stored, 'rawOutput') ? { ...draft, rebuildFromEvidence: true } : draft,
+    reason: item.reason,
+    ...(item.repairField ? { repairField: item.repairField } : {}),
+    ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}),
+    ...(item.acceptedMemories?.length ? { acceptedMemories: item.acceptedMemories } : {}),
+  };
 }
 
-export async function repairExtractionCandidates({ state, generator, sourceMaterial }) {
+function acceptedMemory(memory) {
+  const { title, confidence, importance, canonicalKey, stateLabel, actorRoles, entityMentions, entityScope, sourceRefs, ...claim } = memory;
+  const roles = actorRoles.map(({ confidence, ...role }) => JSON.stringify(role)).sort();
+  const entities = (entityMentions || []).map(({ ref, kind, name }) => [ref, kind, name]).sort();
+  const fingerprint = createHash('sha256').update(JSON.stringify([claim, roles, entities, [...sourceRefs].sort()])).digest('hex');
+  return { fingerprint, content: memory.content, sourceRefs };
+}
+
+function acceptedInScope({ sourceRefs }, references) {
+  return Array.isArray(sourceRefs) && sourceRefs.length > 0 && sourceRefs.every(ref => references.has(ref));
+}
+
+function repairSourceWindows(candidates, messages) {
+  const windowByRef = new Map(messages.map(message => [message.memoryRef, clean(message.archiveWindowId)]));
+  const allWindows = [...new Set(windowByRef.values())];
+  return new Map(candidates.map(item => {
+    const windows = [...new Set(item.evidenceSourceRefs.filter(ref => windowByRef.has(ref)).map(ref => windowByRef.get(ref)))];
+    // The initial references set the boundary. A draft can change across attempts.
+    return [item.index, windows.length ? windows : allWindows];
+  }));
+}
+
+function nextRepairDraft(item, memories, suppliedEntities, inputEntities) {
+  const updates = extractionEntityDeclarationsFor(memories, suppliedEntities);
+  if (!Array.isArray(updates)) return memoryDraft(memories, updates);
+  const previous = extractionEntityDeclarationsFor(memories, item.draft.entities, inputEntities);
+  if (!Array.isArray(previous)) return memoryDraft(memories, updates.length ? updates : previous);
+  const suppliedRefs = new Set(updates.map(entity => entity.ref));
+  return memoryDraft(memories, [
+    ...previous.filter(entity => !suppliedRefs.has(entity.ref)),
+    ...updates,
+  ]);
+}
+
+function repairsEvidenceOnly(item) {
+  return item.repairField === 'sourceRefs' && item.draft.memories?.length === 1 && !item.draft.rebuildFromEvidence;
+}
+
+function repairDraftForModel(item) {
+  if (!repairsEvidenceOnly(item)) return item.draft;
+  const { content, subject, actors, classification, reality, evidenceMode, temporalState, time } = item.draft.memories[0];
+  const { category, target } = classification;
+  return memoryDraft([{ content, subject, actors, classification: { category, target }, reality, evidenceMode, temporalState, time }],
+    item.draft.entities);
+}
+
+export function selectCurrentRepairCandidates(state, { evidence, scoped }) {
+  const originalRefs = new Set(state.messages.map(message => message.memoryRef));
+  const available = [], deferred = [], rejected = [];
+  for (const value of state.candidates) {
+    const item = repairCandidate(value);
+    const original = item.evidenceSourceRefs.filter(ref => originalRefs.has(ref));
+    let outsideScope = false;
+    const keep = refs => {
+      const known = (Array.isArray(refs) ? refs : []).filter(ref => originalRefs.has(ref));
+      const required = known.length ? known : original.length ? original : [...originalRefs];
+      if (!required.length || required.some(ref => !evidence.has(ref))) return false;
+      outsideScope ||= required.some(ref => !scoped.has(ref));
+      return true;
+    };
+    if (Array.isArray(item.draft.memories)) {
+      const memories = item.draft.memories.filter(memory => keep(memory?.sourceRefs));
+      const rebuild = item.draft.rebuildFromEvidence && keep(original);
+      if (memories.length !== item.draft.memories.length || item.draft.rebuildFromEvidence && !rebuild) {
+        rejected.push({ index: item.index, reason: 'Original source changed or was withdrawn.' });
+        item.draft = {
+          ...(memories.length ? memoryDraft(memories, extractionEntityDeclarationsFor(memories, item.draft.entities)) : {}),
+          ...(rebuild && { rebuildFromEvidence: true }),
+        };
+      }
+      if (!memories.length && !rebuild) continue;
+    } else if (!keep(original)) {
+      rejected.push({ index: item.index, reason: 'Original source changed or was withdrawn.' });
+      continue;
+    }
+    item.evidenceSourceRefs = original.filter(ref => evidence.has(ref));
+    if (!item.evidenceSourceRefs.length && item.draft.memories) {
+      item.evidenceSourceRefs = [...new Set(item.draft.memories.flatMap(memory => memory?.sourceRefs || []))].filter(ref => evidence.has(ref));
+    }
+    if (item.acceptedMemories) {
+      item.acceptedMemories = item.acceptedMemories.filter(memory => acceptedInScope(memory, evidence))
+        .map(memory => outsideScope || acceptedInScope(memory, scoped) ? memory : { fingerprint: memory.fingerprint, sourceRefs: memory.sourceRefs });
+    }
+    (outsideScope ? deferred : available).push(item);
+  }
+  return { available, deferred, rejected };
+}
+
+export async function repairExtractionCandidates({ state, generator, repository, sourceMaterial, sourceIsCurrent, contextIsCurrent,
+  resumeSavedDrafts = false, initialMemories = [] }) {
   const timeZone = state.timeZone || DEFAULT_MEMORY_TIME_ZONE;
-  // Persisted repair tasks may predate participant references. Assign them
-  // locally so resuming a task uses the same current model contract.
-  const participants = state.participants.map((person, index) => ({ ...person,
-    ref: person.ref || `P${index + 1}`, displayName: person.displayName || person.name }));
-  const sourceMessage = (message, includeRef = true) => ({
-    ...(includeRef ? { ref: message.memoryRef, ...(message.archiveWindowLabel ? { window: message.archiveWindowLabel } : {}) } : {}),
-    speaker: resolveExtractionSpeaker(message, participants)?.ref || message.speaker,
+  const windowLanguages = new Map([...Map.groupBy(state.messages, message => clean(message.archiveWindowId))]
+    .map(([id, messages]) => [id, extractionContextLanguage(messages)]));
+  const sources = state.messages.map(message => {
+    const outputLanguage = windowLanguages.get(clean(message.archiveWindowId));
+    return message.outputLanguage === outputLanguage ? message : { ...message, outputLanguage };
+  });
+  const participants = (state.participants || []).map(({ actorRole, actorKey, name, aliases }) =>
+    ({ actorRole, actorKey, name, aliases: aliases || [] }));
+  const owner = participants.find(person => person.actorRole === 'agent');
+  const user = participants.find(person => person.actorRole === 'user');
+  const agentId = state.agentId || owner?.actorKey || 'agent';
+  const preparePeople = (messages, contextWindows) => {
+    const all = [...messages, ...contextWindows.flatMap(window => [...window.previousContextMessages, ...window.continuationGuidanceMessages])];
+    const actors = collectExtractionActors(all, { agentId, companionId: owner?.actorKey, companionName: owner?.name,
+      primaryUserId: user?.actorKey, primaryUserName: user?.name });
+    const readEntityHints = repository && createExtractionEntityHintReader(repository, agentId);
+    return { actors, personModel: createExtractionPersonModel(repository, agentId, all, actors, readEntityHints) };
+  };
+  const sourceMessage = (message, personModel, actors, { includeRef = true, includeWindow = false } = {}) => ({
+    ...(includeRef ? { ref: message.memoryRef } : {}),
+    ...(includeWindow && message.archiveWindowLabel ? { window: message.archiveWindowLabel } : {}),
+    speaker: personModel.reference(resolveExtractionSpeaker(message, actors)) || message.speaker,
     timestamp: message.timestamp,
     ...(message.knownAt && message.knownAt !== message.occurredAt
       && sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata }) ? { knownAt: message.knownAt } : {}),
@@ -48,110 +168,319 @@ export async function repairExtractionCandidates({ state, generator, sourceMater
     text: message.text,
   });
   const declarations = new Map(parseExtractionEntities(state.entities).map(entity => [entity.ref, entity]));
-  const entityScope = state.entityScope || extractionEntityScope(state.messages);
-  let pending = state.candidates.map(item => ({ ...item }));
-  const repaired = [], rejected = [], failures = [], generations = [];
+  const entityScope = state.entityScope || extractionEntityScope(sources);
+  const alreadyValid = initialMemories.map(acceptedMemory);
+  const candidates = state.candidates.map(repairCandidate).map(item => ({ ...item, draft: mapExtractionDraft(item.draft, null) }));
+  const windowsByIndex = repairSourceWindows(candidates, sources);
+  const windowByRef = new Map(sources.map(message => [message.memoryRef, clean(message.archiveWindowId)]));
+  const acceptedFingerprints = new Set([...(state.acceptedFingerprints || []), ...alreadyValid.map(memory => memory.fingerprint)]);
+  for (const item of candidates) {
+    const refs = new Set(item.evidenceSourceRefs);
+    const windows = new Set(windowsByIndex.get(item.index));
+    const accepted = alreadyValid.filter(memory => refs.size
+      ? memory.sourceRefs.some(ref => refs.has(ref)) : memory.sourceRefs.every(ref => windows.has(windowByRef.get(ref))));
+    if (accepted.length) item.acceptedMemories = [...new Map([...(item.acceptedMemories || []), ...accepted]
+      .map(memory => [memory.fingerprint, memory])).values()];
+    for (const memory of item.acceptedMemories || []) acceptedFingerprints.add(memory.fingerprint);
+  }
+  const pending = new Map(candidates.map(item => [item.index, item]));
+  const labels = new Map(sources.filter(message => message.archiveWindowLabel)
+    .map(message => [clean(message.archiveWindowId), message.archiveWindowLabel]));
+  const selectMaterial = (items, checkedMaterial) => {
+    const windows = new Set(items.flatMap(item => windowsByIndex.get(item.index)));
+    return {
+      messages: (checkedMaterial?.messages ?? sources).filter(message => windows.has(clean(message.archiveWindowId))
+        && (checkedMaterial || !sourceIsCurrent || sourceIsCurrent(message))),
+      contextWindows: (checkedMaterial?.contextWindows ?? state.contextWindows ?? []).filter(window => windows.has(clean(window.id))).flatMap(window => {
+        if (checkedMaterial || !contextIsCurrent) return [window];
+        const previousContextMessages = window.previousContextMessages.filter(contextIsCurrent);
+        const continuationGuidanceMessages = window.continuationGuidanceMessages.filter(contextIsCurrent);
+        return previousContextMessages.length || continuationGuidanceMessages.length
+          ? [{ ...window, previousContextMessages, continuationGuidanceMessages }] : [];
+      }),
+    };
+  };
+  const repaired = [], rejected = [], failures = [], requestFailures = [], generations = [];
+  const recordCandidateFailure = (item, reason, field = 'responseFeedback') => {
+    item[field] = reason;
+    failures.push({ index: item.index, stage: 'repair', reason });
+  };
   let returnedCount = 0, recoveredCount = 0;
-  for (let attempt = 0; attempt < MAXIMUM_REPAIR_ATTEMPTS && pending.length; attempt++) {
-    const messages = repairMessages({ ...state, candidates: pending });
-    const contextWindows = repairContextWindows(state, messages);
-    const requested = new Map(pending.map(item => [item.index, item]));
-    let response;
-    try {
-      response = await generator({
-        input: JSON.stringify({ timeZone, memoryOwner: participants.find(person => person.actorRole === 'agent')?.ref || '',
-          ...(declarations.size ? { entities: [...declarations.values()] } : {}),
-          candidates: pending.map(item => ({ candidateIndex: item.index, candidate: item.candidate,
-            ...(Object.hasOwn(item, 'rawOutput') ? { rawOutput: item.rawOutput } : {}), validationError: item.reason })),
-          sourceMessages: messages.map(message => sourceMessage(message)),
-          ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({ window: window.label,
-            previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, false)),
-            continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, false)),
-          })) } : {}),
-          participants: participants.map(person => ({ ref: person.ref, name: person.displayName })),
-        }),
-        systemPrompt: [
-          'Correct each supplied memory candidate against its validation error and schema. Return one result for every candidateIndex.',
-          'Use repaired with the corrected memory, rejected with a reason only when no supported content remains, or pending with a reason when correction remains unresolved.',
-          'Preserve supported facts, people and dates. Correct sourceRefs using only sourceMessages that support the memory. Remove an unsupported detail while retaining the supported experience.',
-          'Separate independent facts into distinct memories when needed. When candidate is null, recover the memories from rawOutput.',
-          'Keep known people as P references. Declare other named people, places, organizations, objects, works, animals and concepts once in entities with E references; memories use entityRefs for relevant declarations. Preserve supplied E references for the same objects; use unused E references for new objects. Include the entity table used by repaired memories.',
-          'Use the category matching the supported content. A concrete experience is an event; a stated reflection is a reflection.',
-          'Resolve references with the read-only contextWindows; sourceRefs identify supporting sourceMessages.',
-          ...extractionRepairLanguageInstruction(messages),
-        ].join('\n'),
-        schema: LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
-        schemaName: 'long-term-memory-extraction-repair-v5',
-        ...(sourceMaterial ? { sourceMaterial } : {}),
-      });
-      assertEventSourceExecutionCurrent();
-      generations.push(response);
-      const output = typeof response.output === 'string' ? JSON.parse(response.output) : response.output;
-      if (!output || Object.keys(output).some(key => !['results', 'entities'].includes(key)) || !Array.isArray(output.results)) {
-        throw new Error('Extraction repair requires a results array and optional entities.');
+  let sourceInvalidated = false;
+  const resolveDraft = (item, previousDraft, packet) => {
+    if (!item.draft.memories?.length) return new Error(item.reason);
+    const selected = selectMaterial([item]);
+    const { actors, personModel } = packet || preparePeople(selected.messages, selected.contextWindows);
+    const draft = packet ? item.draft : mapExtractionDraft(item.draft, personModel, { toWire: true });
+    const { output, entities, failures, validationError, rawRemainder } = inspectGeneratedLongTermExtraction(draft,
+      { messages: selected.messages, timeZone, participants: actors, personModel, agentId, entityScope,
+        discardLegacyTimeEvidence: true, requireRelationshipJudgment: state.requireRelationshipJudgment }, declarations);
+    item.draft = mapExtractionDraft(draft, personModel);
+    if (!output) return validationError;
+    const { memories } = output;
+    const confirmedEntities = memories.flatMap(memory => memory.entityMentions || []);
+    for (const { ref, kind, name, aliases, evidence } of confirmedEntities) {
+      const anchor = evidence && { sourceRef: evidence.sourceRef, quote: evidence.quote };
+      declarations.set(ref, { ref, kind, name, aliases, ...(anchor && { evidence: anchor }) });
+    }
+    const before = repaired.length;
+    if (memories.length) {
+      const accepted = new Map((item.acceptedMemories || []).map(memory => [memory.fingerprint, memory]));
+      for (const memory of memories) {
+        const entry = acceptedMemory(memory);
+        if (acceptedFingerprints.has(entry.fingerprint)) continue;
+        repaired.push(memory);
+        accepted.set(entry.fingerprint, entry);
+        acceptedFingerprints.add(entry.fingerprint);
       }
-      const responseEntities = parseExtractionEntities(output.entities);
-      const entities = [...new Map([...declarations, ...responseEntities.map(entity => [entity.ref, entity])]).values()];
-      returnedCount += output.results.length;
-      const counts = new Map();
-      for (const result of output.results) counts.set(result?.candidateIndex, (counts.get(result?.candidateIndex) || 0) + 1);
-      const resolved = new Set();
-      for (const result of output.results) {
-        const item = requested.get(result?.candidateIndex);
-        if (!item) {
-          failures.push({ index: result?.candidateIndex, stage: 'repair', reason: 'Unrequested candidateIndex.' });
-          continue;
-        }
-        try {
-          if (counts.get(item.index) !== 1) throw new Error('Duplicate candidateIndex in repair response.');
-          const parsed = parseGeneratedExtractionRepair({ entities, results: [result] }, { messages, timeZone }).results[0];
-          if (parsed.status === 'pending') throw new Error(parsed.reason);
-          if (parsed.status === 'repaired') {
-            const refs = new Set(messages.map(message => message.memoryRef));
-            if (parsed.memories.some(memory => memory.sourceRefs.some(ref => !refs.has(ref)))) {
-              throw new Error('Repair references a source outside the supplied sourceMessages.');
-            }
-            const memories = normalizeGeneratedLongTermExtraction({ entities, memories: parsed.memories }, { messages, timeZone, participants, entityScope }).memories;
-            const usedEntities = memories.flatMap(memory => memory.entityMentions || []);
-            for (const entity of usedEntities) {
-              const known = declarations.get(entity.ref);
-              if (known && known.kind !== entity.kind) {
-                throw new Error(`Entity ${entity.ref} has type ${known.kind}; use a new reference for a different type.`);
-              }
-            }
-            for (const entity of usedEntities) declarations.set(entity.ref, entity);
-            repaired.push(...memories);
-            recoveredCount++;
-          } else rejected.push({ index: item.index, reason: parsed.reason });
-          resolved.add(item.index);
-        } catch (error) {
-          item.reason = clean(error.message);
-          failures.push({ index: item.index, stage: 'repair', reason: item.reason });
-        }
+      item.acceptedMemories = [...accepted.values()];
+    }
+    const remainingRaw = Boolean(rawRemainder);
+    if (previousDraft && memories.length && repaired.length === before && !failures.length && !remainingRaw) {
+      item.draft = previousDraft;
+      return Object.assign(new Error('Repair returned only memories already retained from this candidate.'),
+        { code: 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' });
+    }
+    if (failures.length || remainingRaw) {
+      const unresolved = failures.map(({ candidate }) => candidate);
+      const confirmedRefs = new Set(confirmedEntities.map(entity => entity.ref));
+      if (memories.length || remainingRaw) {
+        item.draft = {
+          ...(unresolved.length ? mapExtractionDraft(memoryDraft(unresolved, extractionEntityDeclarationsFor(unresolved, entities, confirmedRefs)), personModel) : {}),
+          ...(remainingRaw ? { rebuildFromEvidence: true } : {}),
+        };
       }
-      pending = pending.filter(item => !resolved.has(item.index));
-      for (const item of pending) if (!counts.has(item.index)) {
-        item.reason = 'Repair response omitted this candidateIndex.';
-        failures.push({ index: item.index, stage: 'repair', reason: item.reason });
-      }
-    } catch (error) {
-      assertEventSourceExecutionCurrent();
-      if (!response) generations.push({ ...(error.model ? { model: error.model, requestId: error.requestId } : {}),
-        usage: error.usage, durationMs: error.durationMs, metadata: error.metadata });
-      if (error.code === 'MAX_TOKENS') {
-        error.repairGenerations = generations;
-        throw error;
-      }
-      pending = pending.map(item => ({ ...item, reason: clean(error.message) }));
-      failures.push({ stage: 'repair', reason: clean(error.message) });
-      // Transport providers already apply their own retry policy.
-      if (!response) break;
+      if (remainingRaw || failures.length !== 1 || failures[0].error.repairField !== item.repairField) delete item.repairField;
+      return validationError || new Error(item.reason);
+    }
+    recoveredCount++;
+    pending.delete(item.index);
+  };
+  if (resumeSavedDrafts) {
+    for (const item of candidates) {
+      const previous = item.draft;
+      const error = resolveDraft(item);
+      if (error && (previous.memories?.length || item.draft !== previous)) item.reason = clean(error.message);
     }
   }
-  const pendingMessages = pending.length ? repairMessages({ ...state, candidates: pending }) : [];
-  const pendingContexts = repairContextWindows(state, pendingMessages);
+  const prepareBatch = (current, checkedMaterial, inputEntities) => {
+    const { messages, contextWindows } = selectMaterial(current, checkedMaterial);
+    const { actors, personModel } = preparePeople(messages, contextWindows);
+    const visibleRefs = new Set(messages.map(message => message.memoryRef));
+    const multipleWindows = new Set(messages.map(message => clean(message.archiveWindowId))).size > 1;
+    const evidenceOnly = current.every(repairsEvidenceOnly);
+    const hasEvidenceRepair = evidenceOnly || current.some(repairsEvidenceOnly);
+    const sameNameCandidates = evidenceOnly ? [] : personModel.sameNameCandidates(messages);
+    const relationshipCandidates = evidenceOnly ? [] : [...new Map(messages.map(message => [clean(message.archiveWindowId), message.archiveWindowLabel]))]
+      .flatMap(([id, window]) => [...personModel.relationshipComparisons(id).values()].map(({ display, memoryId }) => {
+        personModel.hintMemoryIds.add(memoryId);
+        return { ...display, ...(multipleWindows && { window }) };
+      }));
+    const drafts = current.map(item => {
+      const sourceWindows = multipleWindows ? windowsByIndex.get(item.index).map(id => labels.get(id)).filter(Boolean) : [];
+      const allowedWindows = new Set(windowsByIndex.get(item.index));
+      const acceptedMemories = repairsEvidenceOnly(item) ? [] : (item.acceptedMemories || [])
+        .filter(memory => typeof memory.content === 'string' && acceptedInScope(memory, visibleRefs)
+          && memory.sourceRefs.every(ref => allowedWindows.has(windowByRef.get(ref))))
+        .map(({ content, sourceRefs }) => ({ content, sourceRefs }));
+      return { candidateIndex: item.index, draft: mapExtractionDraft(repairDraftForModel(item), personModel, { toWire: true }),
+        ...(repairsEvidenceOnly(item) ? { repairField: item.repairField } : {}),
+        ...(sourceWindows.length ? { sourceWindows } : {}), validationError: item.reason,
+        ...(acceptedMemories.length ? { acceptedMemories } : {}),
+        ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}) };
+    });
+    return { messages, contextWindows, actors, personModel,
+      estimatedOutputTokens: 32 + drafts.reduce((total, { draft, repairField }) => total
+        + (repairField ? 96 : Math.max(384, countModelTokens(JSON.stringify(draft)) + 128)), 0),
+      request: {
+        input: JSON.stringify({ outputLanguage: extractionOutputLanguage(extractionContextLanguage(messages)),
+          timeZone, memoryOwner: personModel.reference(actors.find(person => person.actorRole === 'agent')) || '',
+          ...(inputEntities.size ? { entities: [...inputEntities.values()] } : {}),
+          candidates: drafts,
+          sourceMessages: messages.map(message => sourceMessage(message, personModel, actors, { includeWindow: multipleWindows })),
+          ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({
+            ...(multipleWindows ? { window: window.label } : {}),
+            previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+            continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+          })) } : {}),
+          ...personModelTable(personModel),
+          ...(sameNameCandidates.length && { sameNameCandidates }),
+          ...(relationshipCandidates.length && { relationshipCandidates }),
+        }),
+        systemPrompt: evidenceOnly ? [
+          '为每个 candidateIndex 从 sourceMessages 选出支持整条记忆的原话编号，返回 repaired 和 sourceRefs。只返回编号，不重写记忆或补充事实。',
+          ...(multipleWindows ? ['引用候选 sourceWindows 内同一窗口的原话。'] : []),
+          '缺少支持整条记忆的原话时返回 rejected 和原因。依据尚不确定时返回 pending 和原因。',
+        ].join('\n') : [
+          '根据 validationError 和 Schema 修复每份草稿。每个 candidateIndex 返回一项结果。',
+          '修复成功时用 repaired 返回修好的记忆。仅在没有可保留且有原话依据的记忆时用 rejected 并说明原因。问题仍未解决时用 pending 并说明原因。',
+          '只修改解决报错和保持相关字段一致所需的字段。保留有依据的事实、人物和日期，以及原话中的否定、不确定性和适用条件。删除缺乏依据的细节，保留有原话依据的经历。',
+          '用 sourceRefs 引用 sourceMessages 中支持本条记忆的原话。',
+          ...(hasEvidenceRepair ? ['候选有 repairField 时，只返回该字段和结果状态。原话需要支持整条草稿。'] : []),
+          ...(multipleWindows ? ['使用候选 sourceWindows 内的原话，每条记忆只引用同一窗口。'] : []),
+           '按 time 的字段说明填写相对日期。正文保留原话的时间说法和精度。仅有截止、多个备选日期或换算基准不明时，time 填 null。',
+          'draft.memories 是当前待修的一组记忆，draft.entities 是随附的实体声明。需要时将独立事实拆成多条记忆。返回整组修复结果，保留已有的正确字段和所有有依据的拆分条目。',
+          ...(drafts.some(item => item.acceptedMemories) ? ['acceptedMemories 是已保留的拆分记忆。返回 draft 中仍待修且尚未保留的事实。'] : []),
+          ...(current.some(item => item.draft.rebuildFromEvidence) ? [
+            'draft.rebuildFromEvidence 为 true 时，从该候选的原话重新提取有依据的事项结果、实际进展和人物事实。',
+          ] : []),
+          ...(current.some(item => item.responseFeedback) ? ['responseFeedback 补充说明回包问题或待解决点。'] : []),
+          PERSON_MODEL_TEXT_INSTRUCTION,
+          ...(sameNameCandidates.length ? ['按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。'] : []),
+          RELATIONSHIP_JUDGMENT_GUIDANCE,
+          '同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 抄姓名或称谓。正文用该姓名或称谓，结构化人物字段用 E 编号。',
+          ...(contextWindows.length ? ['使用只读的 contextWindows 理解指代。'] : []),
+        ].join('\n'),
+        schema: LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
+        modelSchema: extractionRepairModelSchema(evidenceOnly ? 'evidence' : hasEvidenceRepair ? 'mixed' : 'drafts'),
+        schemaName: 'long-term-memory-extraction-repair-v5',
+        timeZone,
+        decodeOutput: output => decodeExtractionRepairOutput(output, { messages, timeZone }),
+      },
+    };
+  };
+  const budget = modelRequestTokenBudget(generator);
+  const groups = pending.size ? [{ items: [...pending.values()], attempts: 0 }] : [];
+  const previousOutcomes = new Map();
+  const retry = (items, attempts) => {
+    const remaining = items.filter(item => {
+      const outcome = { draft: item.draft, reason: item.reason, responseFeedback: item.responseFeedback,
+        acceptedMemories: (item.acceptedMemories || []).map(memory => memory.fingerprint) };
+      const stalled = isDeepStrictEqual(outcome, previousOutcomes.get(item.index));
+      previousOutcomes.set(item.index, outcome);
+      if (stalled) failures.push({ index: item.index, stage: 'repair', reason: 'Repair repeated the same draft and reason.' });
+      return !stalled;
+    });
+    if (remaining.length && attempts + 1 < MAXIMUM_REPAIR_ATTEMPTS) groups.push({ items: remaining, attempts: attempts + 1 });
+  };
+  const recordRequestFailure = (items, reason) => {
+    const failure = { stage: 'repair', candidateIndices: items.map(item => item.index), reason };
+    failures.push(failure);
+    requestFailures.push(failure);
+  };
+  while (groups.length) {
+    let { items, attempts } = groups.shift();
+    const available = selectMaterial(items);
+    if (sourceIsCurrent) {
+      const currentRefs = new Set(available.messages.map(message => message.memoryRef));
+      const selection = selectCurrentRepairCandidates({ ...state, candidates: items }, { evidence: currentRefs, scoped: currentRefs });
+      for (const item of items) pending.delete(item.index);
+      for (const item of selection.available) pending.set(item.index, item);
+      items = selection.available;
+      if (selection.rejected.length) {
+        sourceInvalidated = true;
+        rejected.push(...selection.rejected);
+      }
+      if (!items.length) continue;
+    }
+    // Interpret references against the bindings supplied with this request.
+    const inputEntities = new Map(declarations);
+    const { items: current, request, budgetFailure, messages, contextWindows, actors, personModel } = fitModelRequestBatch(items,
+      batch => prepareBatch(batch, available, inputEntities), budget);
+    if (items.length > current.length) groups.unshift({ items: items.slice(current.length), attempts });
+    if (budgetFailure) {
+      recordRequestFailure(current, budgetFailure);
+      continue;
+    }
+    const material = typeof sourceMaterial === 'function'
+      ? sourceMaterial({ messages, contextWindows, memoryIds: [...personModel.hintMemoryIds] }) : sourceMaterial;
+    if (material) request.sourceMaterial = material;
+    let response, decodeError;
+    try {
+      ({ generation: response, decodeError } = await requestExtractionOutput(generator, request));
+    } catch (error) {
+      assertEventSourceExecutionCurrent();
+      generations.push({ ...(error.model ? { model: error.model, requestId: error.requestId } : {}),
+        usage: error.usage, durationMs: error.durationMs, metadata: error.metadata });
+      recordRequestFailure(current, clean(error.message));
+      // Truncation shrinks the work. Both children retain the parent's remaining
+      // reply-repair allowance. The provider owns transport retries.
+      if (modelRequestFailureKind(error) === 'output') {
+        groups.push(...splitModelRequestItems(current).map(items => ({ items, attempts })));
+      }
+      continue;
+    }
+
+    assertEventSourceExecutionCurrent();
+    if (!personModel.isCurrent()) {
+      recordRequestFailure(current, 'Person evidence changed during extraction repair.');
+      continue;
+    }
+    generations.push(response);
+    let output;
+    try {
+      output = readExtractionRepairResponse(response.output);
+    } catch (error) {
+      const reason = clean((decodeError || error).message);
+      for (const item of current) item.responseFeedback = reason;
+      failures.push({ stage: 'repair', reason });
+      retry(current, attempts);
+      continue;
+    }
+    returnedCount += output.results.length;
+    const requested = new Map(current.map(item => [item.index, item]));
+    const counts = new Map();
+    for (const result of output.results) counts.set(result?.candidateIndex, (counts.get(result?.candidateIndex) || 0) + 1);
+    for (const result of output.results) {
+      const item = requested.get(result?.candidateIndex);
+      if (!item) {
+        failures.push({ index: result?.candidateIndex, stage: 'repair', reason: 'Unrequested candidateIndex.' });
+        continue;
+      }
+      if (counts.get(item.index) !== 1) {
+        recordCandidateFailure(item, 'Duplicate candidateIndex in repair response.');
+        continue;
+      }
+      let envelope;
+      try { envelope = parseExtractionRepairResultEnvelope(result); }
+      catch (error) {
+        recordCandidateFailure(item, clean(error.message));
+        continue;
+      }
+      if (envelope.status === 'pending') {
+        recordCandidateFailure(item, envelope.reason);
+        continue;
+      }
+      if (envelope.status === 'rejected') {
+        rejected.push({ index: item.index, reason: envelope.reason });
+        pending.delete(item.index);
+        continue;
+      }
+      const previousDraft = item.draft;
+      if (repairsEvidenceOnly(item)) {
+        const sourceRefs = envelope.sourceRefs ?? (envelope.memories?.length === 1 ? envelope.memories[0].sourceRefs : null);
+        if (!sourceRefs) {
+          recordCandidateFailure(item, 'Extraction evidence repair requires sourceRefs for the existing draft.');
+          continue;
+        }
+        const { evidence: ignored, ...memory } = item.draft.memories[0];
+        item.draft = mapExtractionDraft({ ...item.draft, memories: [{ ...memory, sourceRefs }] }, personModel, { toWire: true });
+      } else {
+        if (!envelope.memories) {
+          recordCandidateFailure(item, 'This extraction repair requires a corrected memory.');
+          continue;
+        }
+        item.draft = nextRepairDraft(item, envelope.memories, output.entities, inputEntities);
+      }
+      delete item.responseFeedback;
+      const error = resolveDraft(item, previousDraft, { actors, personModel });
+      if (error) recordCandidateFailure(item, clean(error.message),
+        error.code === 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' ? 'responseFeedback' : 'reason');
+    }
+    for (const item of current) if (!counts.has(item.index)) {
+      recordCandidateFailure(item, 'Repair response omitted this candidateIndex.');
+    }
+    const unresolved = current.filter(item => pending.has(item.index));
+    retry(unresolved, attempts);
+  }
+  const remaining = [...pending.values()];
+  const { messages: pendingMessages, contextWindows: pendingContexts } = selectMaterial(remaining);
   return { memories: repaired, recoveredCount,
-    rejected, failures, returnedCount, generations,
-    state: pending.length ? { candidates: pending, entityScope, ...(declarations.size ? { entities: [...declarations.values()] } : {}), messages: pendingMessages,
-      ...(pendingContexts.length ? { contextWindows: pendingContexts } : {}), participants, timeZone } : null };
+    rejected, failures, returnedCount, generations, sourceInvalidated,
+    state: remaining.length ? { candidates: remaining.map(item => ({ ...item, draft: mapExtractionDraft(item.draft, null) })), agentId, entityScope,
+      ...(acceptedFingerprints.size ? { acceptedFingerprints: [...acceptedFingerprints] } : {}),
+      ...(declarations.size ? { entities: [...declarations.values()] } : {}), messages: pendingMessages,
+      ...(pendingContexts.length ? { contextWindows: pendingContexts } : {}),
+      ...(requestFailures.length ? { requestFailures } : {}), participants, timeZone,
+      ...(state.requireRelationshipJudgment && { requireRelationshipJudgment: true }) } : null };
 }

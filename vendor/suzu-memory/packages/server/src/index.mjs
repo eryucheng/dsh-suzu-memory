@@ -337,8 +337,10 @@ export function createMemoryHttpServer({
         const body = await readJson(request, bodyLimit);
         success(response, await memory.processPendingEvents({
           signal,
+          ...(body.sourceScope === undefined ? {} : { sourceScope: body.sourceScope }),
           chunkPolicy: body.chunkPolicy,
           maximumEvents: integer(body.maximumEvents, 100, 500),
+          ...(body.maximumContentTokens === undefined ? {} : { maximumContentTokens: integer(body.maximumContentTokens, undefined, 10_000_000) }),
           maximumContentCharacters: integer(
             body.maximumContentCharacters,
             undefined,
@@ -374,7 +376,6 @@ export function createMemoryHttpServer({
         success(response, memory.maintenanceStatus({
           limit: integer(url.searchParams.get("limit"), 100, 500),
           lane: clean(url.searchParams.get('lane')) || 'all',
-          minimumStructureMemories: integer(url.searchParams.get('minimumStructureMemories'), undefined, 500),
         }));
         return;
       }
@@ -382,11 +383,13 @@ export function createMemoryHttpServer({
         const body = await readJson(request, bodyLimit);
         success(response, await memory.runMaintenance({
           signal,
+          ...(body.sourceScope === undefined ? {} : { sourceScope: body.sourceScope }),
           chunkPolicy: body.chunkPolicy,
           lane: clean(body.lane) || "all",
           processInputEvents: body.processInputEvents !== false,
           maximumInputBatches: integer(body.maximumInputBatches, 1, 20),
           maximumEvents: integer(body.maximumEvents, 100, 500),
+          ...(body.maximumContentTokens === undefined ? {} : { maximumContentTokens: integer(body.maximumContentTokens, undefined, 10_000_000) }),
           maximumContentCharacters: integer(
             body.maximumContentCharacters,
             undefined,
@@ -396,6 +399,7 @@ export function createMemoryHttpServer({
           maximumTasks: integer(body.maximumTasks, 10, 100),
           maximumStateRequests: integer(body.maximumStateRequests, 10, 500),
           maximumConsolidationRuns: integer(body.maximumConsolidationRuns, 3, 100),
+          ...(body.flushStructure === undefined ? {} : { flushStructure: body.flushStructure === true }),
           batchSize: integer(body.batchSize, 10, 10),
           now: body.now,
         }));
@@ -452,12 +456,31 @@ export function createMemoryHttpServer({
       }
       const highLevelRevocation = highLevelProposalPath(url.pathname, "revoke");
       if (method === "POST" && highLevelRevocation) {
-        if (highLevelRevocation.type !== "relation") {
-          failure(response, 400, "UNSUPPORTED_REVOCATION", "Only accepted relation proposals can be revoked safely.");
+        const { type, id } = highLevelRevocation;
+        if (type === "reported-state" || type === 'structure' || type === 'state-promotion') {
+          const detail = memory.getReviewConsoleProposal(type, id);
+          if (!detail?.permissions?.canRevoke) {
+            failure(response, 400, "UNSUPPORTED_REVOCATION", `This ${type} proposal has no result it can withdraw.`);
+            return;
+          }
+          const body = await readJson(request, bodyLimit);
+          if (type === 'state-promotion' && !clean(body.reason)) {
+            failure(response, 400, "INVALID_BODY", "Revoking a state promotion requires a reason.");
+            return;
+          }
+          success(response, memory.resolveHighLevelProposal(type, id, {
+            action: type === 'state-promotion' ? 'revoke' : 'dismiss',
+            actor: body.actor,
+            reason: body.reason,
+          }));
+          return;
+        }
+        if (type !== "relation") {
+          failure(response, 400, "UNSUPPORTED_REVOCATION", "This proposal type does not support withdrawal.");
           return;
         }
         const body = await readJson(request, bodyLimit);
-        success(response, memory.revokeHighLevelRelation(highLevelRevocation.id, {
+        success(response, memory.revokeHighLevelRelation(id, {
           actor: body.actor,
           reason: body.reason,
         }));
@@ -517,9 +540,10 @@ export function createMemoryHttpServer({
         const body = await readJson(request, bodyLimit);
         success(response, await memory.search(body.query, {
           signal,
+          ...(body.sourceScope === undefined ? {} : { sourceScope: body.sourceScope }),
           now: body.now,
+          time: body.time,
           anchors: body.anchors,
-          anchorSelection: body.anchorSelection,
           queryPerspective: body.queryPerspective,
           world: body.world,
           allowCrossWorld: body.allowCrossWorld,

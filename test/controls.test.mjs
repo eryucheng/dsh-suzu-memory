@@ -12,6 +12,8 @@ import { PERSONA_PREFIX_SECTION, renderPrompt } from '@deepseek-ai/dsh-system-pr
 import { maintenanceWindow } from '../src/schedule.mjs';
 import { compactionBatches } from '../src/compaction.mjs';
 import { DshMemoryRuntime } from '../src/runtime.mjs';
+import { sourceScope } from '../src/events.mjs';
+import { runImmediateMemoryMaintenance } from '@suzu-memory/core';
 import { Config, resolveConfig } from '../src/config.mjs';
 import * as plugin from '../src/index.mjs';
 import { host, config, session, user, assistant, textChunks, eventCandidate, enableConversation, consoleClient } from './helpers.mjs';
@@ -94,12 +96,16 @@ test('process now joins active automatic work and continues across the window bo
   const value = session(); user(value, '周末准备去看新展。'); assistant(value, '周末见。');
   const automatic = runtime.maintain(value, { force: true, automatic: true });
   await start;
+  const memory = runtime.sessions.get(value.id).memory;
+  const runMaintenance = memory.runMaintenance.bind(memory);
+  const continuation = t.mock.method(memory, 'runMaintenance', options => runMaintenance(options));
   const manual = runtime.maintain(value, { force: true });
   assert.equal(manual, automatic);
   allowed = false; runtime.tick();
   assert.equal(adapter.calls[0].signal.aborted, false);
   release();
   assert.equal((await manual).status, 'completed');
+  assert.ok(continuation.mock.calls.some(call => call.arguments[0].flushStructure), 'The joined manual request flushes the organization tail.');
 });
 
 test('session opt-in scopes the tool and the master switch restores native prompts', async t => {
@@ -165,6 +171,72 @@ async function loop(t, script, overrides={}, enabled=true) {
   const handle=await result.ctx.agentLoop.createAgent(result.ctx,{sessionId:SessionId('batched-'+t.name),agentOptions:{provider:'test',model:'deepseek-test'}});
   t.after(()=>handle.dispose());if(enabled)await enableConversation(result.ctx,handle.agent);return {...result,handle,agent:handle.agent};
 }
+
+for (const deferred of [false, true]) test(`real DSH compaction drains a short organization batch once (deferred=${deferred})`, async t => {
+  let runtime, allowed = true;
+  const view = DshMemoryRuntime.prototype.view;
+  t.mock.method(DshMemoryRuntime.prototype, 'view', function (session) {
+    runtime = this;
+    return view.call(this, session);
+  });
+  const organizationInputs = [];
+  const { ctx, adapter, agent } = await loop(t, options => {
+    if (options.purpose === 'compaction') return textChunks('The museum visit took place.');
+    const input = options.messages.at(-1)?.content[0]?.text;
+    if (!input?.startsWith('{') || !JSON.parse(input).continuityEvents) return textChunks('The museum reservation was confirmed.');
+    const material = JSON.parse(input);
+    organizationInputs.push(material);
+    const memories = new Map([...material.memories, ...material.historicalMaterial.memories].map(memory => [memory.id, memory]));
+    const matches = material.continuityEvents.map(({ memoryId, candidateIds }) => ({
+      memoryId, candidateId: candidateIds[0], resolution: 'matched', relation: 'completes',
+      memorySourceIds: memories.get(memoryId).sourceIds, candidateSourceIds: memories.get(candidateIds[0]).sourceIds,
+      rationale: 'The reply confirms the museum booking mentioned in the plan.',
+    }));
+    return textChunks(JSON.stringify({ structure: { creations: [], attachments: [] },
+      relations: { proposals: [] }, continuity: { matches } }));
+  }, { automaticMaintenance: true, consoleEnabled: false });
+  adapter.resolveModel = async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 100000 } });
+  await ctx.plugin(BasicCompaction, { auto: false, retainTokens: 0, headroomTokens: 1000, maxTokens: 500 });
+  t.mock.method(runtime, 'window', () => ({ enabled: true, automatic: true, offPeakOnly: deferred, allowed }));
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'I reserved two museum tickets for Friday. '.repeat(35) }],
+    source: { kind: 'user' } }));
+  await agent.whenIdle();
+  const entry = runtime.require(agent.session), { memory, identity: { agentId } } = entry;
+  const scope = sourceScope(agent.session);
+  await memory.processPendingEvents({ sourceScope: scope, maximumEvents: 10, memoriesOverride: [] });
+  const utterances = memory.listMemories({ kinds: ['utterance'] }).items;
+  assert.equal(utterances.length, 2);
+  memory.withRepository(repository => {
+    const ids = utterances.map((utterance, index) => {
+      const proof = repository.listMemorySources(utterance.id)[0];
+      const node = repository.upsertMemory({ id: `museum-${index}`, agentId, kind: 'event', layer: 'episodic',
+        content: utterance.content, subjectRole: 'user', subjectKey: 'user' });
+      repository.linkSource(node.id, proof.id);
+      return node.id;
+    });
+    runImmediateMemoryMaintenance({ repository, agentId, memoryIds: ids, batchId: 'short-archive',
+      followUpTaskTypes: ['structure-proposal'] });
+  }, { sourceScope: scope });
+  runtime.scheduleArchive(agent.session);
+  await entry.running;
+  assert.equal(organizationInputs.length, 0);
+  assert.equal(memory.maintenanceStatus().structureQueue.accumulatingTaskCount, 1);
+
+  allowed = !deferred;
+  assert.ok(await ctx.compaction.compactNow(agent, new AbortController().signal));
+  if (deferred) {
+    assert.equal(organizationInputs.length, 0);
+    assert.equal(entry.flushStructure, true);
+    allowed = true;
+    runtime.tick();
+  }
+  await entry.running;
+  assert.equal(organizationInputs.length, 1);
+  assert.equal(organizationInputs[0].memories.length, 2);
+  assert.equal(memory.maintenanceStatus().structureQueue.accumulatingTaskCount, 0);
+  assert.equal(memory.getMemory('museum-1').memory.metadata.eventContinuity.targetMemoryId, 'museum-0');
+  assert.equal(entry.flushStructure, false);
+});
 
 test('long native compaction batches the entire source and lands one merged checkpoint', async t => {
   const {ctx,adapter,agent}=await loop(t,options=>options.purpose==='compaction'?textChunks('保留展览计划与同行人的约定。'):textChunks('收到。'),{compactionBatchCharacters:4000});

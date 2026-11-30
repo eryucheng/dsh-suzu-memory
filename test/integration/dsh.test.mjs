@@ -8,6 +8,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { dateKeyInTimeZone, resolveCalendarArguments } from '@suzu-memory/core';
 import { createMemoryService } from '@suzu-memory/service';
 import * as plugin from '../../src/index.mjs';
 import { sessionMemoryId } from '../../src/events.mjs';
@@ -37,18 +38,25 @@ test('a memory storage failure warns while DSH still creates and chats in the se
 });
 
 test('the installed DSH services run conversation, maintenance, recall, and plugin unload', async t => {
-  let search = false;
+  const text = '我预订了下周三到周五的灯塔博物馆研修，三天都参加。';
+  const rangeArgs = { unit: 'week', offset: 1, weekday: 3, through: { unit: 'week', offset: 1, weekday: 5 } };
+  let searchArgs;
   const { ctx, adapter } = await host(t, options => {
     if (options.system?.includes('JSON Schema')) {
       const schema = JSON.parse(options.system.split('JSON 对象。不要输出 Markdown 或解释。\n').at(-1));
-      if (schema.properties?.memories) return textChunks(JSON.stringify({ memories: [eventCandidate()] }));
+      if (schema.properties?.memories) {
+        assert.ok(schema.properties.memories.items.properties.time.anyOf[0].properties.through);
+        return textChunks(JSON.stringify({ memories: [{ ...eventCandidate(text), temporalState: 'planned',
+          time: { ref: 'M0001', ...rangeArgs, spansRange: true } }] }));
+      }
       const output = Object.fromEntries(Object.entries(schema.properties || {}).map(([name, value]) => [name, value.type === 'array' ? [] : value.type === 'string' ? (value.enum?.[0] || '') : value.type === 'boolean' ? false : 0]));
       return textChunks(JSON.stringify(output));
     }
-    if (search) {
-      search = false;
+    if (searchArgs) {
+      const argumentsDelta = JSON.stringify(searchArgs);
+      searchArgs = null;
       const id = ToolCallId('recall-1');
-      return [{ type: 'tool-call-delta', index: 0, id, name: 'suzu_memory_search', argumentsDelta: '{"query":"灯塔博物馆"}' },
+      return [{ type: 'tool-call-delta', index: 0, id, name: 'suzu_memory_search', argumentsDelta },
         { type: 'finish', reason: { kind: 'tool-calls' } }];
     }
     return textChunks('我记得灯塔博物馆。');
@@ -62,10 +70,11 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
   const handle = await ctx.agentLoop.createAgent(ctx, { sessionId: SessionId('conversation-integration'), agentOptions: { provider: 'test', model: 'deepseek-test' } });
   const agent = handle.agent;
   await enableConversation(ctx, agent);
-  agent.followup(createUserMessage({ content: [{ type: 'text', text: '今天去了灯塔博物馆。' }], source: { kind: 'user' } }));
+  agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }));
   await agent.whenIdle();
   const memory = createMemoryService({ dataRoot: settings.dataRoot, agentId: sessionMemoryId(agent.id), defaults: { memoryOwner: 'Assistant', primaryUserId: 'user', userName: 'User' } });
-  assert.equal(memory.listInputEvents().total, 2);
+  const inputs = memory.listInputEvents();
+  assert.equal(inputs.total, 2);
   const maintain = await ctx.commands.execute(agent, '/suzu-memory-maintain', [], new AbortController().signal);
   assert.equal(maintain.result.kind, 'success', JSON.stringify(maintain));
   assert.match(maintain.result.text, /completed/);
@@ -74,16 +83,24 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
   const prior = adapter.calls.filter(call => !call.system?.includes('JSON Schema')).at(-1);
   assert.ok(!prior.system?.includes('Suzu Memory'));
   assert.deepEqual(prior.tools.map(tool => tool.name), ['suzu_memory_search']);
-  search = true;
+  assert.equal(prior.tools[0].parameters.properties.time.properties.through.properties.weekday.maximum, 7);
+  const date = dateKeyInTimeZone(inputs.items.find(item => item.actor_role === 'user').occurred_at, memory.defaults.retrieval.timeZone);
+  const expected = resolveCalendarArguments(date, rangeArgs);
+  const events = memory.listMemories({ kinds: ['event'] }).items;
+  assert.deepEqual(events.find(item => item.content === text)?.metadata.eventTimeRange, { ...expected, spansRange: true });
+  searchArgs = { query: '那几天有什么安排', time: { date: expected.startDate, through: { date: expected.endDate }, topic: '' } };
   agent.followup(createUserMessage({ content: [{ type: 'text', text: '我之前去了哪里？' }], source: { kind: 'user' } }));
   await agent.whenIdle();
   const logs = agent.session.snapshotEvents();
   const results = logs.filter(event => event.type === 'tool/result');
-  assert.ok(results.some(event => JSON.stringify(event.data).includes('灯塔博物馆')));
+  assert.ok(results.some(event => JSON.stringify(event.data).includes('事件期间：' + expected.startDate + ' 至 ' + expected.endDate)));
   const subsequent = adapter.calls.filter(call => !call.system?.includes('JSON Schema')).at(-1);
   assert.deepEqual(subsequent.messages.slice(0, prior.messages.length), prior.messages);
   assert.ok(!JSON.stringify(subsequent.messages).includes('consoleUrl'));
   assert.ok(!JSON.stringify(subsequent.messages).includes('suzu-memory-maintain'));
+  const invalidTime = await ctx.tools.execute({ callId: ToolCallId('invalid-time'), name: 'suzu_memory_search',
+    arguments: { query: '灯塔博物馆', time: '昨天' }, agent, signal: new AbortController().signal });
+  assert.equal(invalidTime.isError, false);
   await handle.dispose();
   await fiber.dispose();
   const missing = await ctx.tools.execute({ callId: ToolCallId('after-dispose'), name: 'suzu_memory_search', arguments: { query: 'museum' }, signal: new AbortController().signal });

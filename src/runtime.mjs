@@ -83,7 +83,8 @@ export class DshMemoryRuntime {
     if (this.closing) return;
     for (const entry of this.sessions.values()) {
       this.workSignal(entry);
-      if (!this.budget.snapshot().exhausted && entry.recovered && this.enabledFor(entry.session) && !entry.running && !entry.activation.signal.aborted && this.window().allowed && (entry.pendingEvents || entry.maintenancePending)) {
+      if (!this.budget.snapshot().exhausted && entry.recovered && this.enabledFor(entry.session) && !entry.running && !entry.activation.signal.aborted && this.window().allowed
+        && (entry.pendingEvents || entry.maintenancePending || entry.flushStructure)) {
         this.scheduleArchive(entry.session, { flush: entry.deferred || (this.window().offPeakOnly && entry.autoCheckedOffset < 0) });
       }
     }
@@ -199,7 +200,8 @@ export class DshMemoryRuntime {
     entry = { session, identity, memory, generator,
       cursor: { nextOffset }, pendingCharacters: 0, pendingEvents: 0,
       flushThrough: 0, autoCheckedOffset: -1, pendingDirty: false, maintenancePending: false,
-      controller, activation: new AbortController(), workController: null, manualWork: false, deferred: false, recoveryNeeded: false, recovered: false,
+      controller, activation: new AbortController(), workController: null, manualWork: false, flushStructure: false,
+      deferred: false, recoveryNeeded: false, recovered: false,
       running: null, error: null };
     if (!this.enabledFor(session)) entry.activation.abort(Object.assign(new Error('记忆运行已暂停，已有数据仍可查看与审核。'), { code: 'MEMORY_PAUSED' }));
     this.refreshPending(entry);
@@ -242,10 +244,11 @@ export class DshMemoryRuntime {
     entry.pendingDirty = false;
   }
 
-  maintenanceWork(entry, lane = 'all') {
-    const { work } = entry.memory.maintenanceStatus({ limit: 1, lane });
-    return { pending: work.total, completed: Object.values(work.completed).reduce((sum, value) => sum + value, 0),
-      total: work.allPending };
+  maintenanceWork(entry, lane = 'all', flushStructure = false) {
+    const { work, structureQueue } = entry.memory.maintenanceStatus({ limit: 1, lane });
+    const waitingForTokens = flushStructure ? structureQueue.accumulatingTaskCount : 0;
+    return { pending: work.total + waitingForTokens, completed: Object.values(work.completed).reduce((sum, value) => sum + value, 0),
+      total: work.allPending + waitingForTokens };
   }
 
   chunkPolicy(flush) {
@@ -274,17 +277,21 @@ export class DshMemoryRuntime {
 
   maintain(session, { force = false, lane = 'all', automatic = false, ...maintenanceOptions } = {}) {
     const { entry } = this.consume(session);
+    const semanticLane = lane !== 'embedding';
+    if (semanticLane && (maintenanceOptions.flushStructure ?? (force && !automatic))) entry.flushStructure = true;
     if (force && ['all', 'semantic'].includes(lane) && maintenanceOptions.processInputEvents !== false) entry.flushThrough = Math.max(entry.flushThrough, entry.cursor.nextOffset);
     if (entry.running) {
       if (!automatic && entry.workController.signal.aborted) {
         return entry.running.then(() => this.maintain(session, { force, lane, automatic, ...maintenanceOptions }));
       }
       if (!automatic) entry.manualWork = true;
-      return entry.runningLane === 'all' || entry.runningLane === lane ? entry.running
-        : entry.running.then(() => this.maintain(session, { force, lane, automatic, ...maintenanceOptions }));
+      if (entry.runningLane === 'all' || entry.runningLane === lane) {
+        return entry.running;
+      }
+      return entry.running.then(() => this.maintain(session, { force, lane, automatic, ...maintenanceOptions }));
     }
     if (automatic && !this.window().allowed) { entry.deferred = true; return Promise.resolve({ status: 'deferred' }); }
-    if (!force && !entry.pendingEvents && !entry.maintenancePending) return Promise.resolve({ status: 'idle' });
+    if (!force && !(semanticLane && entry.flushStructure) && !entry.pendingEvents && !entry.maintenancePending) return Promise.resolve({ status: 'idle' });
     const work = async () => {
       entry.manualWork = !automatic;
       entry.runningLane = lane;
@@ -307,6 +314,7 @@ export class DshMemoryRuntime {
         this.workSignal(entry)?.throwIfAborted();
         const flushing = entry.flushThrough;
         const offset = flushing || entry.cursor.nextOffset;
+        const flushingStructure = semanticLane && entry.flushStructure;
         const result = await entry.memory.runMaintenance({
           ...maintenanceOptions,
           lane,
@@ -316,12 +324,13 @@ export class DshMemoryRuntime {
           maximumTasks: this.config.maximumMaintenanceTasks,
           maximumStateRequests: this.config.maximumStateRequests,
           maximumConsolidationRuns: this.config.maximumConsolidationRuns,
+          flushStructure: flushingStructure,
           chunkPolicy: this.chunkPolicy(Boolean(flushing)),
           sourceScope: sourceScope(session, offset),
           signal: workSignal,
         });
         entry.controller.signal.throwIfAborted();
-        const remaining = this.maintenanceWork(entry, lane);
+        const remaining = this.maintenanceWork(entry, lane, flushingStructure);
         entry.maintenancePending = remaining.total > 0;
         if (result.status === 'completed-with-failures') {
           entry.error = '记忆整理尚有失败任务，可查看审核台或再次执行整理。';
@@ -332,17 +341,24 @@ export class DshMemoryRuntime {
         const last = result.semantic?.inputBatches?.at(-1);
         if (last?.status === 'skipped' && entry.flushThrough === flushing) entry.flushThrough = 0;
         if (entry.flushThrough && entry.flushThrough !== flushing) continue;
-        const maintenanceProgressed = remaining.pending > 0 && (!previousWork
+        if (semanticLane && !flushingStructure && entry.flushStructure) continue;
+        const replanned = (result.semantic?.consolidation?.counts?.replanned ?? 0) > 0;
+        const maintenanceProgressed = remaining.pending > 0 && (!previousWork || replanned
           || remaining.completed > previousWork.completed || remaining.pending < previousWork.pending);
         previousWork = remaining;
         if (maintenanceProgressed) continue;
+        if (flushingStructure && !remaining.pending && !entry.flushThrough) entry.flushStructure = false;
         if (!['all', 'semantic'].includes(lane) || maintenanceOptions.processInputEvents === false) return result;
         if (last?.status === 'waiting') {
           if (entry.cursor.nextOffset !== offset
             && (entry.pendingCharacters >= this.config.archiveBatchCharacters || entry.pendingEvents >= this.config.archiveBatchMessages)) continue;
           return result;
         }
-        if (!entry.pendingEvents) { entry.flushThrough = 0; return result; }
+        if (!entry.pendingEvents) {
+          entry.flushThrough = 0;
+          if (flushingStructure && !remaining.pending) entry.flushStructure = false;
+          return result;
+        }
         if (entry.cursor.nextOffset === offset) {
           const progressed = result.semantic?.inputBatches?.some(batch => ['processed', 'quarantined'].includes(batch.status));
           if (progressed) continue;
@@ -359,22 +375,25 @@ export class DshMemoryRuntime {
       }
       entry.error = `记忆整理未完成：${error.code || error.name}。`;
       throw error;
-    }).finally(() => { entry.running = null; entry.workController = null; entry.manualWork = false; entry.runningLane = null; });
+    }).finally(() => {
+      entry.running = null; entry.workController = null; entry.manualWork = false; entry.runningLane = null;
+    });
     return entry.running;
   }
 
-  scheduleArchive(session, { flush = false } = {}) {
+  scheduleArchive(session, { flush = false, flushStructure = false } = {}) {
     if (!this.enabledFor(session) || !this.window().automatic || !this.window().enabled || this.closing) return;
     try {
       const { entry } = this.consume(session);
+      if (flush) entry.flushThrough = Math.max(entry.flushThrough, entry.cursor.nextOffset);
+      if (flushStructure) entry.flushStructure = true;
       if (this.budget.snapshot().exhausted) { entry.deferred = true; return; }
       if (!this.window().allowed) {
-        if (flush) entry.flushThrough = Math.max(entry.flushThrough, entry.cursor.nextOffset);
-        entry.deferred = Boolean(entry.pendingEvents || entry.maintenancePending || flush);
+        entry.deferred = Boolean(entry.pendingEvents || entry.maintenancePending || flush || entry.flushStructure);
         return;
       }
-      if (!entry.pendingEvents && !entry.maintenancePending && !flush) return;
-      if (!flush) {
+      if (!entry.pendingEvents && !entry.maintenancePending && !flush && !entry.flushStructure) return;
+      if (!flush && !entry.flushStructure) {
         if (entry.running || (entry.autoCheckedOffset === entry.cursor.nextOffset && !entry.maintenancePending)) return;
         if (!entry.maintenancePending && !entry.flushThrough && entry.pendingCharacters < this.config.archiveBatchCharacters && entry.pendingEvents < this.config.archiveBatchMessages) return;
       }

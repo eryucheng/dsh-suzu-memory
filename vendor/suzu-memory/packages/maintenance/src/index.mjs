@@ -1,18 +1,15 @@
 import { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, memoryMaintenanceTaskPayload as taskPayload, enqueueMemoryMaintenanceTasks } from '@suzu-memory/core';
-export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES } from '@suzu-memory/core';
-import { assertEventSourceExecutionCurrent } from '@suzu-memory/core';
+export { MAINTENANCE_LANES, MAINTENANCE_TASK_TYPES, runImmediateMemoryMaintenance,
+  assessReportedStateAutoAcceptance, autoAcceptReportedStateProposals } from '@suzu-memory/core';
+import { assertEventSourceExecutionCurrent, assertOrganizationInputCurrent } from '@suzu-memory/core';
 import { randomUUID } from "node:crypto";
-import { claimAccumulatedStructureTasks, inspectAccumulatedStructureTasks, deferSmallConsolidationRuns,
-  DEFAULT_MINIMUM_STRUCTURE_MEMORIES } from "./structure-batching.mjs";
-export { DEFAULT_MINIMUM_STRUCTURE_MEMORIES } from "./structure-batching.mjs";
+import { claimAccumulatedStructureTasks, inspectAccumulatedStructureTasks, planStructureProposalParts } from "./structure-batching.mjs";
 
-import { processPendingStateAnalysisRequests, prepareEventContinuity, applyEventContinuity } from "@suzu-memory/analysis";
+import { processPendingStateAnalysisRequests, DEFAULT_MAXIMUM_STATE_REQUESTS, findOrganizationHistoryCandidates } from "@suzu-memory/analysis";
 import {
   DIRECT_INGESTION_MEMORY_KINDS,
-  resolveReportedStateProposal,
-  isRepeatedReportedStateTransition,
   materializePendingReportedStateProposals,
-  syncMemoryRelationshipMemberships,
+  runImmediateMemoryMaintenance,
   updateAssociationGraph,
 } from "@suzu-memory/core";
 import {
@@ -26,7 +23,6 @@ import {
   prepareStructureGeneration,
   refreshStructureSummary,
   runBudgetedMemoryParts,
-  memoryBudgetError,
   blockedMemoryPartsError,
 } from "@suzu-memory/structurer";
 
@@ -47,317 +43,6 @@ function boundedInteger(value, fallback, minimum, maximum, label) {
     throw new Error(`${label} must be an integer between ${minimum} and ${maximum}.`);
   }
   return parsed;
-}
-
-
-
-
-
-/**
- * Runs only deterministic work for newly stored memories. It never scans old
- * data and never invokes an external model. Expensive follow-up work is merely
- * recorded in the persistent maintenance queue.
- */
-export function runImmediateMemoryMaintenance({
-  repository,
-  agentId,
-  batchId = "",
-  memoryIds = [],
-  embeddingMemoryIds = memoryIds,
-  followUpTaskTypes = [MAINTENANCE_TASK_TYPES.memoryEmbedding, MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.eventContinuity],
-  planConsolidation = true,
-  requiredFollowUpEnqueue = false,
-} = {}) {
-  if (!repository) throw new Error("Immediate memory maintenance requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  const normalizedMemoryIds = uniqueStrings(memoryIds).sort();
-  const normalizedEmbeddingMemoryIds = uniqueStrings(embeddingMemoryIds).sort();
-  const normalizedFollowUpTaskTypes = uniqueStrings(followUpTaskTypes);
-  if (!normalizedAgentId) throw new Error("Immediate memory maintenance requires agentId.");
-  if (normalizedFollowUpTaskTypes.some((taskType) => (
-    !Object.values(MAINTENANCE_TASK_TYPES).includes(taskType)
-  ))) {
-    throw new Error("Immediate memory maintenance received an unknown follow-up task type.");
-  }
-  if (!normalizedMemoryIds.length && !normalizedEmbeddingMemoryIds.length) {
-    return {
-      status: "skipped",
-      reason: "no-new-memories",
-      relationshipMemberships: { status: "skipped", linked: 0 },
-      associations: { status: "skipped", memories: 0 },
-      consolidationPlan: null,
-      queued: [],
-      warnings: [],
-    };
-  }
-
-  const warnings = [];
-  const provisionalMemoryIdSet = new Set(normalizedMemoryIds.filter((memoryId) => (
-    repository.getMemory(memoryId)?.layer === "provisional"
-  )));
-  const formalMemoryIds = normalizedMemoryIds.filter((memoryId) => (
-    !provisionalMemoryIdSet.has(memoryId)
-  ));
-  let relationshipMemberships = { status: "skipped", linked: 0 };
-  let associations = { status: "skipped", memories: 0 };
-  let consolidationPlan = null;
-  const queued = [];
-  try {
-    relationshipMemberships = formalMemoryIds.length
-      ? syncMemoryRelationshipMemberships({
-        repository,
-        agentId: normalizedAgentId,
-        memoryIds: formalMemoryIds,
-      })
-      : relationshipMemberships;
-  } catch (error) {
-    assertEventSourceExecutionCurrent();
-    warnings.push(`Relationship membership sync failed: ${error.message}`);
-  }
-  try {
-    associations = formalMemoryIds.length ? updateAssociationGraph({
-      repository,
-      agentId: normalizedAgentId,
-      memoryIds: formalMemoryIds,
-    }) : associations;
-  } catch (error) {
-    assertEventSourceExecutionCurrent();
-    warnings.push(`Association update failed: ${error.message}`);
-  }
-  if (planConsolidation && formalMemoryIds.length) {
-    const eligibleIds = formalMemoryIds.filter(id => DIRECT_INGESTION_MEMORY_KINDS.includes(repository.getMemory(id)?.kind));
-    consolidationPlan = { status: "accumulating", memoryIds: eligibleIds };
-    if (eligibleIds.length && !normalizedFollowUpTaskTypes.includes(MAINTENANCE_TASK_TYPES.structureProposal)) {
-      normalizedFollowUpTaskTypes.push(MAINTENANCE_TASK_TYPES.structureProposal);
-    }
-  }
-  try {
-    if (normalizedFollowUpTaskTypes.includes(MAINTENANCE_TASK_TYPES.memoryEmbedding)) {
-      if (normalizedEmbeddingMemoryIds.length) {
-        queued.push(...enqueueMemoryMaintenanceTasks({
-          repository,
-          agentId: normalizedAgentId,
-          payload: taskPayload({
-            repository,
-            agentId: normalizedAgentId,
-            batchId,
-            memoryIds: normalizedEmbeddingMemoryIds,
-          }),
-          taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding],
-        }));
-      }
-    }
-    const eventIds = formalMemoryIds.filter(id => {
-      const memory = repository.getMemory(id);
-      return memory?.kind === 'event' && memory.status === 'active' && !memory.metadata?.eventContinuity;
-    });
-    if (eventIds.length && normalizedFollowUpTaskTypes.includes(MAINTENANCE_TASK_TYPES.eventContinuity)) queued.push(...enqueueMemoryMaintenanceTasks({ repository, agentId: normalizedAgentId,
-      payload: taskPayload({ repository, agentId: normalizedAgentId, batchId, memoryIds: eventIds }),
-      taskTypes: [MAINTENANCE_TASK_TYPES.eventContinuity] }));
-    const semanticTaskTypes = normalizedFollowUpTaskTypes.filter((taskType) => (
-      taskType !== MAINTENANCE_TASK_TYPES.memoryEmbedding && taskType !== MAINTENANCE_TASK_TYPES.eventContinuity
-    ));
-    if (formalMemoryIds.length && semanticTaskTypes.length) {
-      queued.push(...enqueueMemoryMaintenanceTasks({
-        repository,
-        agentId: normalizedAgentId,
-        payload: taskPayload({
-          repository,
-          agentId: normalizedAgentId,
-          batchId,
-          memoryIds: formalMemoryIds,
-        }),
-        taskTypes: semanticTaskTypes,
-      }));
-    }
-  } catch (error) {
-    assertEventSourceExecutionCurrent();
-    if (requiredFollowUpEnqueue) throw error;
-    warnings.push(`Follow-up maintenance enqueue failed: ${error.message}`);
-  }
-  return {
-    status: warnings.length ? "completed-with-warnings" : "completed",
-    relationshipMemberships,
-    associations,
-    consolidationPlan,
-    queued: queued.map((task) => ({
-      id: task.id,
-      lane: task.lane,
-      taskType: task.task_type,
-      status: task.status,
-      wasInserted: task.wasInserted,
-    })),
-    warnings,
-  };
-}
-
-const SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS = new Set(["create", "reinforce"]);
-
-function isDirectSelfReport(observation) {
-  const payload = observation?.payload || {};
-  switch (clean(observation?.state_family)) {
-    case "preference":
-      return payload.explicitExpression?.directness === "explicit_self_statement";
-    case "identity":
-      return payload.subject?.attribution === "explicit_self_report";
-    case "belief":
-      return payload.holder?.attribution === "explicit_self_statement";
-    case "value":
-      return payload.holder?.attribution === "explicit_self_statement"
-        && ["explicit_principle", "reasoned_priority"].includes(payload.basis?.evidenceType);
-    case "goal":
-      return payload.holder?.attribution === "explicit_self_statement";
-    case "capability":
-      return payload.holder?.attribution === "explicit_self_statement"
-        && payload.performance?.evidenceType === "self_report";
-    case "self_concept":
-      return ["explicit_self_definition", "explicit_self_reflection"]
-        .includes(payload.holder?.attribution);
-    case "condition":
-    case "habit":
-      return payload.evidenceBasis === "explicit_self_report";
-    case "disposition":
-      return payload.evidenceType === "explicit_self_description";
-    case "relationship":
-      return payload.perspective?.attribution === "explicit_self_statement";
-    case "affective_association":
-      return payload.experiencer?.attribution === "explicit_self_report";
-    default:
-      return false;
-  }
-}
-
-/**
- * Deterministic gate for the only high-level proposal class that may be
- * accepted without a human: a new or reinforcing state explicitly stated by
- * the same person. It does not use content keywords or model confidence alone.
- */
-export function assessReportedStateAutoAcceptance({
-  repository,
-  agentId,
-  proposalId,
-} = {}) {
-  if (!repository) throw new Error("Reported-state auto-accept assessment requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  const proposal = repository.getReportedStateProposal(normalizedAgentId, proposalId);
-  if (!proposal) return { eligible: false, reason: "proposal-not-found", proposal: null };
-  if (proposal.review_state !== "pending") {
-    return { eligible: false, reason: `proposal-${proposal.review_state}`, proposal };
-  }
-  if (!SAFE_AUTOMATIC_REPORTED_STATE_ACTIONS.has(proposal.action) && !isRepeatedReportedStateTransition(repository, proposal)) {
-    return { eligible: false, reason: "state-transition-requires-review", proposal };
-  }
-  if (!["user", "agent", "other"].includes(proposal.subject_role)) {
-    return { eligible: false, reason: "subject-is-not-an-individual", proposal };
-  }
-  const requestId = clean(proposal.metadata?.stateAnalysisRequestId);
-  const request = requestId
-    ? repository.getStateAnalysisRequest(normalizedAgentId, requestId)
-    : null;
-  if (!request
-    || request.evidence_mode !== "explicit"
-    || request.representation_layer !== "reported"
-    || request.subject_role !== proposal.subject_role
-    || request.subject_key !== proposal.subject_key
-    || request.canonical_key !== proposal.canonical_key) {
-    return { eligible: false, reason: "request-boundary-mismatch", proposal };
-  }
-  const observation = repository.getStateEvidenceObservation(
-    normalizedAgentId,
-    proposal.selectedObservationId,
-  );
-  if (!observation
-    || observation.lifecycle !== "current"
-    || observation.qualification !== "qualified"
-    || observation.subject_role !== proposal.subject_role
-    || observation.subject_key !== proposal.subject_key
-    || observation.canonical_key !== proposal.canonical_key
-    || clean(observation.scope?.currentRepresentationLayer) !== "reported"
-    || !isDirectSelfReport(observation)) {
-    return { eligible: false, reason: "selected-evidence-is-not-direct-self-report", proposal };
-  }
-  const memoryId = clean(observation.memory_id || observation.memoryId);
-  const detail = repository.getMemoryDetail(normalizedAgentId, memoryId);
-  const isOwnUtterance = detail?.roles.some((role) => (
-    role.role === "speaker"
-    && role.actor_role === proposal.subject_role
-    && role.actor_key === proposal.subject_key
-    && Boolean(role.is_primary)
-  ));
-  if (!isOwnUtterance
-    || !request.memoryIds.includes(memoryId)
-    || observation.sourceIds.some((sourceId) => !request.sourceIds.includes(sourceId))) {
-    return { eligible: false, reason: "speaker-or-source-boundary-mismatch", proposal };
-  }
-  return {
-    eligible: true,
-    reason: "explicit-self-report",
-    proposal,
-    request,
-    observation,
-  };
-}
-
-export function autoAcceptReportedStateProposals({
-  repository,
-  agentId,
-  proposalIds = [],
-} = {}) {
-  if (!repository) throw new Error("Reported-state auto-acceptance requires a repository.");
-  const normalizedAgentId = clean(agentId);
-  if (!normalizedAgentId) throw new Error("Reported-state auto-acceptance requires agentId.");
-  const accepted = [];
-  const deferred = [];
-  for (const proposalId of uniqueStrings(proposalIds)) {
-    const assessment = assessReportedStateAutoAcceptance({
-      repository,
-      agentId: normalizedAgentId,
-      proposalId,
-    });
-    if (!assessment.eligible) {
-      deferred.push({ proposalId, reason: assessment.reason });
-      continue;
-    }
-    try {
-      const resolution = resolveReportedStateProposal(repository, {
-        agentId: normalizedAgentId,
-        proposalId,
-        action: "accept",
-        resolvedBy: "system:auto-explicit-self-report-v1",
-        note: "Accepted by deterministic explicit self-report policy v1.",
-      });
-      const memoryIds = uniqueStrings([
-        resolution.memory?.id,
-        resolution.previous?.id,
-      ]);
-      accepted.push({
-        proposalId,
-        resolution,
-        maintenance: runImmediateMemoryMaintenance({
-          repository,
-          agentId: normalizedAgentId,
-          batchId: `auto-reported-state:${proposalId}`,
-          memoryIds,
-          followUpTaskTypes: [
-            MAINTENANCE_TASK_TYPES.memoryEmbedding,
-          ],
-          planConsolidation: true,
-        }),
-      });
-    } catch (error) {
-    assertEventSourceExecutionCurrent();
-      deferred.push({
-        proposalId,
-        reason: "acceptance-revalidation-failed",
-        error: error.message,
-      });
-    }
-  }
-  return {
-    status: accepted.length ? "completed" : "no-eligible-proposals",
-    accepted,
-    deferred,
-  };
 }
 
 function taskMemoryIds(tasks) {
@@ -397,6 +82,7 @@ function structureTaskResult(report) {
       .filter(Boolean),
     duplicateIds: (report?.duplicates || []).map((item) => clean(item.id)).filter(Boolean),
     rejected: Array.isArray(report?.rejected) ? report.rejected.length : 0,
+    rejections: Array.isArray(report?.rejected) ? report.rejected : [],
     warnings: Array.isArray(report?.warnings) ? report.warnings.map(clean).filter(Boolean) : [],
   };
 }
@@ -468,8 +154,10 @@ export async function runEmbeddingMaintenance({
   agentId,
   embeddingProvider,
   usageLedgerPath = "",
-  maximumTasks = 10,
+  maximumTasks = 50,
   batchSize = 10,
+  embeddingConcurrency,
+  deferAssociations = false,
   workerId = `embedding-${randomUUID()}`,
 } = {}) {
   if (!repository) throw new Error("Embedding maintenance requires a repository.");
@@ -482,7 +170,7 @@ export async function runEmbeddingMaintenance({
     agentId: normalizedAgentId,
     lane: MAINTENANCE_LANES.embedding,
     taskTypes: [MAINTENANCE_TASK_TYPES.memoryEmbedding],
-    maximumTasks: boundedInteger(maximumTasks, 10, 1, 100, "maximumTasks"),
+    maximumTasks: boundedInteger(maximumTasks, 50, 1, 100, "maximumTasks"),
     workerId,
   });
   if (!claimed.tasks.length) {
@@ -497,15 +185,17 @@ export async function runEmbeddingMaintenance({
       ledgerPath: usageLedgerPath,
       memoryIds,
       batchSize: boundedInteger(batchSize, 10, 1, 10, "batchSize"),
+      concurrency: embeddingConcurrency,
     });
-    // Keep semantic edges on the same durable task as their vectors. If this
-    // step fails, the embedding task is retried; a later retry also refreshes
-    // edges for vectors that were already written before the interruption.
-    const associations = updateAssociationGraph({
+    const associationMemoryIds = deferAssociations
+      ? memoryIds.filter(id => !DIRECT_INGESTION_MEMORY_KINDS.includes(repository.getMemory(id)?.kind)) : memoryIds;
+    const associations = associationMemoryIds.length ? updateAssociationGraph({
       repository,
       agentId: normalizedAgentId,
-      memoryIds,
-    });
+      memoryIds: associationMemoryIds,
+      candidateMemoryIds: [...associationMemoryIds, ...findOrganizationHistoryCandidates({ repository, agentId: normalizedAgentId,
+        memoryIds: associationMemoryIds, embeddingModel: embeddingProvider.model }).candidateIds],
+    }) : { status: 'deferred', reason: 'organization-owns-associations' };
     const taskResults = finishTaskGroup({
       repository,
       agentId: normalizedAgentId,
@@ -605,14 +295,40 @@ async function processRetrievalContextTasks({
 
 async function processStructureTasks({ repository, agentId, tasks, batch,
   workerId, generator, usageLedgerPath }) {
+  const { parts, ...queuedBatch } = batch;
+  // A persisted old part keeps its original contract. New capable providers
+  // transfer the batch directly to the one durable organization owner.
+  const planned = batch.organizationMode === 'unified-v1'
+    || (generator.supportsPlannedOrganization === true && !parts?.some(part => part.result));
   const checkpoint = () => repository.transaction(() => {
     for (const task of tasks) repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId,
       result: { structureBatch: batch } });
   });
   try {
+    assertOrganizationInputCurrent(repository, agentId, batch.organizationInput);
+    if (planned) {
+      const completed = repository.transaction(() => {
+        const { waitingMemoryIds, ...newMemoryPlan } = batch.newMemoryPlan || {};
+        const runId = batch.organizationRunId || (batch.memoryIds.length ? planMemoryConsolidation({ repository, agentId,
+          triggerMemoryIds: batch.memoryIds, organizeNewMemories: true,
+          excludeNewMemoryIds: waitingMemoryIds,
+          metadata: { accumulatedStructureBatchId: batch.id,
+            ...(batch.newMemoryPlan ? { newMemoryPlan } : {}) } }).id : '');
+        const transferred = { ...queuedBatch, organizationRunId: runId, organizationMode: 'unified-v1' };
+        return tasks.map(task => repository.finishMaintenanceTask({ agentId, taskId: task.id, workerId,
+          result: { status: 'completed', structureBatch: transferred, processedMemoryVersions: batch.memoryVersions,
+            consolidationRunId: runId } }));
+      });
+      return { reports: [{ status: 'planned', runId: completed[0]?.result.consolidationRunId || '' }], completed, failed: [] };
+    }
+    if (!parts) {
+      batch.parts = planStructureProposalParts(repository, batch);
+      checkpoint();
+    }
     await runBudgetedMemoryParts({ parts: batch.parts, checkpoint,
       prepare: part => prepareStructureGeneration({ repository, agentId, batchId: part.id,
-        memoryIds: part.memoryIds, generator }),
+        memoryIds: part.memoryIds, generator,
+        snapshotOptions: { excludedGraphMemoryIds: new Set(batch.newMemoryPlan?.waitingMemoryIds) } }),
       execute: async (part, preparedGeneration) => {
         const report = await proposeStructuresForBatch({ repository, agentId, batchId: part.id,
           memoryIds: part.memoryIds, generator, usageLedgerPath, preparedGeneration });
@@ -625,10 +341,12 @@ async function processStructureTasks({ repository, agentId, tasks, batch,
         return { ...structureTaskResult(report), queued: queued.queued, maintenanceWarnings: queued.warnings };
       },
     });
+    assertOrganizationInputCurrent(repository, agentId, batch.organizationInput);
     const finishedIds = uniqueStrings(batch.parts.filter(part => part.status === "completed").flatMap(part => part.memoryIds));
     if (!batch.consolidationPlanned) {
       const consolidationPlan = finishedIds.length ? planMemoryConsolidation({
         repository, agentId, triggerMemoryIds: finishedIds,
+        excludeNewMemoryIds: batch.newMemoryPlan?.waitingMemoryIds,
         metadata: { accumulatedStructureBatchId: batch.id },
       }) : null;
       batch.consolidationPlanned = true;
@@ -644,7 +362,7 @@ async function processStructureTasks({ repository, agentId, tasks, batch,
     return { reports: batch.parts.map(part => part.result), completed, failed: [] };
   } catch (error) {
     assertEventSourceExecutionCurrent();
-    const blockedParts = batch.parts.filter(part => part.status === 'blocked');
+    const blockedParts = batch.parts?.filter(part => part.status === 'blocked') ?? [];
     const blockedIds = blockedParts.length ? new Set(blockedParts.flatMap(part => part.memoryIds)) : null;
     const completed = [];
     const failed = repository.transaction(() => tasks.flatMap(task => {
@@ -673,9 +391,10 @@ export async function runSemanticTaskMaintenance({
   agentId,
   retrievalContextGenerator,
   structureGenerator,
+  embeddingProvider,
   usageLedgerPath = "",
   maximumTasks = 10,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
+  flushStructure = false,
   workerId = `semantic-${randomUUID()}`,
 } = {}) {
   if (!repository) throw new Error("Semantic task maintenance requires a repository.");
@@ -697,8 +416,8 @@ export async function runSemanticTaskMaintenance({
     workerId,
   }) : { workerId, tasks: [] };
   const structureBatch = typeof structureGenerator === "function"
-    ? claimAccumulatedStructureTasks({ repository, agentId: normalizedAgentId, workerId,
-      minimumMemories: boundedInteger(minimumStructureMemories, DEFAULT_MINIMUM_STRUCTURE_MEMORIES, 2, 100, "minimumStructureMemories") })
+    ? claimAccumulatedStructureTasks({ repository, agentId: normalizedAgentId, workerId, flushStructure,
+      generator: structureGenerator, embeddingModel: embeddingProvider?.model })
     : { tasks: [], memoryIds: [], pendingMemoryCount: 0 };
   claimed.tasks.push(...structureBatch.tasks);
   if (!claimed.tasks.length) {
@@ -725,7 +444,7 @@ export async function runSemanticTaskMaintenance({
         assertEventSourceExecutionCurrent();
         failed.push(repository.failMaintenanceTask({ agentId: normalizedAgentId, taskId: task.id, workerId,
           errorMessage: error.message, errorDetails: { stage: 'structure-summary', errorCode: error.code || '' },
-          retry: !['MEMORY_STRUCTURE_INPUT_TOO_LARGE', 'MAX_TOKENS'].includes(error.code) }));
+          retry: error.category !== 'invalid-candidate' && !['MEMORY_STRUCTURE_INPUT_TOO_LARGE', 'MAX_TOKENS'].includes(error.code) }));
       }
     }
     results.summaries = { completed, failed };
@@ -796,47 +515,6 @@ export async function runSemanticTaskMaintenance({
   };
 }
 
-export async function runEventContinuityMaintenance({ repository, agentId, generator, embeddingProvider,
-  maximumTasks = 10, usageLedgerPath = '', maximumRequestCharacters }) {
-  if (typeof generator !== 'function' || typeof embeddingProvider !== 'function') {
-    return { status: 'disabled', reason: 'event-continuity-provider-not-configured', completed: [], failed: [] };
-  }
-  const claimed = repository.claimMaintenanceTasks({ agentId, lane: 'semantic',
-    taskTypes: [MAINTENANCE_TASK_TYPES.eventContinuity], maximumTasks, workerId: `event-continuity-${randomUUID()}` });
-  const completed = [], failed = [];
-  for (const task of claimed.tasks) {
-    const progress = task.result?.eventContinuityProgress || { parts: [{ id: task.id, memoryIds: task.payload.memoryIds, status: 'pending' }] };
-    const checkpoint = () => repository.checkpointMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-      result: { eventContinuityProgress: progress } });
-    try {
-      await runBudgetedMemoryParts({ parts: progress.parts, checkpoint,
-        prepare: async part => {
-          try { return await prepareEventContinuity({ repository, agentId, memoryIds: part.memoryIds, generator, embeddingProvider,
-            usageLedgerPath, maximumRequestCharacters }); }
-          catch (error) {
-            if (error.code === 'MEMORY_STATE_ANALYSIS_INPUT_TOO_LARGE') throw memoryBudgetError(error.message);
-            throw error;
-          }
-        },
-        execute: (part, prepared) => applyEventContinuity({ repository, agentId, prepared, generator, usageLedgerPath }),
-      });
-      const blocked = blockedMemoryPartsError(progress.parts, 'Complete event continuity evidence exceeds the request budget.');
-      if (blocked) throw blocked;
-      completed.push(repository.finishMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-        result: { eventContinuityProgress: progress } }));
-    } catch (error) {
-      assertEventSourceExecutionCurrent();
-      failed.push(repository.failMaintenanceTask({ agentId, taskId: task.id, workerId: claimed.workerId,
-        errorMessage: error.message, retry: !['MAX_TOKENS', 'MEMORY_STRUCTURE_INPUT_TOO_LARGE', 'MEMORY_STRUCTURE_OUTPUT_FULL', 'MEMORY_OUTPUT_LIMIT',
-          'MEMORY_EVENT_CONTINUITY_COVERAGE', 'MEMORY_TASK_SCHEMA_INVALID'].includes(error.code),
-          errorDetails: { stage: 'event-continuity', memoryIds: task.payload.memoryIds, errorCode: error.code || '',
-            providerDiagnostics: error.diagnostics || {} },
-        result: { eventContinuityProgress: progress } }));
-    }
-  }
-  return { status: failed.length ? 'partial-failure' : 'completed', completed, failed };
-}
-
 export async function runSemanticMemoryMaintenance({
   repository,
   embeddingProvider,
@@ -846,10 +524,10 @@ export async function runSemanticMemoryMaintenance({
   retrievalContextGenerator = null,
   usageLedgerPath = "",
   maximumTasks = 10,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES,
-  maximumStateRequests = 10,
+  flushStructure = false,
+  maximumStateRequests = DEFAULT_MAXIMUM_STATE_REQUESTS,
+  firstStageBatchOptions,
   maximumConsolidationRuns = 3,
-  maximumRequestCharacters,
 } = {}) {
   const normalizedAgentId = clean(agentId);
   if (!repository || !normalizedAgentId) {
@@ -863,45 +541,46 @@ export async function runSemanticMemoryMaintenance({
       generator,
       maxRequests: boundedInteger(
         maximumStateRequests,
-        10,
+        DEFAULT_MAXIMUM_STATE_REQUESTS,
         1,
         500,
         "maximumStateRequests",
       ),
       usageLedgerPath,
+      firstStageBatchOptions,
     })
     : { status: "disabled", reason: "generation-provider-not-configured", selected: 0 };
+  const applications = new Map();
+  for (const { automaticApplication } of stateAnalysis.results || []) {
+    if (automaticApplication && !applications.has(automaticApplication.proposalId)) {
+      applications.set(automaticApplication.proposalId, automaticApplication);
+    }
+  }
+  const accepted = [...applications.values()].filter(application => application.resolution);
+  const deferred = [...applications.values()].filter(application => !application.resolution);
+  // Preserve the existing diagnostics field. Formal application keeps review pending.
   const automaticStateAcceptance = stateAnalysis.status === "disabled"
     ? { status: "disabled", reason: stateAnalysis.reason, accepted: [], deferred: [] }
-    : autoAcceptReportedStateProposals({
-      repository,
-      agentId: normalizedAgentId,
-      proposalIds: (stateAnalysis.results || [])
-        .map((result) => clean(result.proposal?.id))
-        .filter(Boolean),
-    });
+    : { status: accepted.length ? "completed" : "no-eligible-proposals", accepted, deferred };
   const pendingStateMaterialization = materializePendingReportedStateProposals(repository, {
     agentId: normalizedAgentId,
-  });
-  const eventContinuity = await runEventContinuityMaintenance({ repository, agentId: normalizedAgentId,
-    generator, embeddingProvider, maximumTasks, usageLedgerPath, maximumRequestCharacters });
-  if (typeof structureGenerator === "function") deferSmallConsolidationRuns({
-    repository, agentId: normalizedAgentId, minimumMemories: minimumStructureMemories,
   });
   const semanticTasks = await runSemanticTaskMaintenance({
     repository,
     agentId: normalizedAgentId,
+    embeddingProvider,
     retrievalContextGenerator,
     structureGenerator,
     usageLedgerPath,
     maximumTasks,
-    minimumStructureMemories,
+    flushStructure,
   });
   const consolidation = typeof structureGenerator === "function"
     ? await processPlannedConsolidationRuns({
       repository,
       agentId: normalizedAgentId,
       generator: structureGenerator,
+      embeddingProvider,
       maximumRuns: boundedInteger(
         maximumConsolidationRuns,
         3,
@@ -910,7 +589,6 @@ export async function runSemanticMemoryMaintenance({
         "maximumConsolidationRuns",
       ),
       usageLedgerPath,
-      minimumTriggerMemories: minimumStructureMemories,
     })
     : { status: "disabled", reason: "structure-provider-not-configured", selected: 0 };
   const hasFailures = [
@@ -918,7 +596,6 @@ export async function runSemanticMemoryMaintenance({
     stateAnalysis.status,
     automaticStateAcceptance.status,
     consolidation.status,
-    eventContinuity.status,
   ].some((status) => ["failed", "partial-failure", "completed-with-failures"].includes(status));
   return {
     status: hasFailures || pendingStateMaterialization.failed.length ? "completed-with-failures" : "completed",
@@ -926,13 +603,12 @@ export async function runSemanticMemoryMaintenance({
     stateAnalysis,
     automaticStateAcceptance,
     pendingStateMaterialization,
-    eventContinuity,
     consolidation,
   };
 }
 
-export function inspectMaintenance({ repository, agentId, limit = 100,
-  minimumStructureMemories = DEFAULT_MINIMUM_STRUCTURE_MEMORIES } = {}) {
+export function inspectMaintenance({ repository, agentId, limit = 100, structureGenerator, embeddingProvider,
+  includeStructureReadiness = true, structurePlanObserver } = {}) {
   if (!repository || !clean(agentId)) {
     throw new Error("Inspecting maintenance requires repository and agentId.");
   }
@@ -953,9 +629,9 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
     WHERE agent_id = ?
     GROUP BY lane, task_type, status
   `).all(normalizedAgentId).map(row => [`${row.lane}:${row.task_type}:${row.status}`, row.count]));
-  const structureQueue = taskCounts['semantic:structure-proposal:pending'] || taskCounts['semantic:structure-proposal:running']
+  const structureQueue = includeStructureReadiness && (taskCounts['semantic:structure-proposal:pending'] || taskCounts['semantic:structure-proposal:running'])
     ? inspectAccumulatedStructureTasks({ repository, agentId: normalizedAgentId,
-      minimumMemories: boundedInteger(minimumStructureMemories, DEFAULT_MINIMUM_STRUCTURE_MEMORIES, 2, 100, 'minimumStructureMemories') })
+      generator: structureGenerator, embeddingModel: embeddingProvider?.model, structurePlanObserver })
     : { accumulatingTaskCount: 0, pendingMemoryCount: 0 };
   const stateRequests = repository.listStateAnalysisRequests(normalizedAgentId, {
     statuses: ["pending", "blocked", "failed"],
@@ -971,8 +647,10 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
     ]),
   );
   const consolidationTotals = Object.fromEntries(repository.database.prepare(`
-    SELECT status, COUNT(*) AS count FROM memory_consolidation_runs WHERE agent_id = ? GROUP BY status
-  `).all(normalizedAgentId).map(row => [row.status, row.count]));
+    SELECT CASE WHEN status IN ('completed', 'no_proposals') AND error_message <> ''
+      THEN 'incomplete' ELSE status END AS outcome, COUNT(*) AS count
+    FROM memory_consolidation_runs WHERE agent_id = ? GROUP BY outcome
+  `).all(normalizedAgentId).map(row => [row.outcome, row.count]));
   return {
     status: "ready",
     taskCounts,
@@ -991,6 +669,7 @@ export function inspectMaintenance({ repository, agentId, limit = 100,
       planned: Number(consolidationTotals.planned || 0),
       running: Number(consolidationTotals.running || 0),
       failed: Number(consolidationTotals.failed || 0),
+      incomplete: Number(consolidationTotals.incomplete || 0),
     },
   };
 }
@@ -1000,12 +679,10 @@ export function maintenanceWorkStatus(status, providers = {}, { lane = 'all' } =
   if (!['all', 'embedding', 'semantic'].includes(lane)) throw new Error('Unknown maintenance lane.');
   const supported = type => type === MAINTENANCE_TASK_TYPES.memoryEmbedding
     ? typeof providers.embedding === 'function'
-    : type === MAINTENANCE_TASK_TYPES.eventContinuity
-      ? typeof providers.generator === 'function' && typeof providers.embedding === 'function'
-      : type === MAINTENANCE_TASK_TYPES.retrievalContext
-        ? typeof providers.retrievalContextGenerator === 'function' || providers.retrievalContextGenerator === null
-        : [MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.structureSummary].includes(type)
-          && typeof providers.structureGenerator === 'function';
+    : type === MAINTENANCE_TASK_TYPES.retrievalContext
+      ? typeof providers.retrievalContextGenerator === 'function' || providers.retrievalContextGenerator === null
+      : [MAINTENANCE_TASK_TYPES.structureProposal, MAINTENANCE_TASK_TYPES.structureSummary].includes(type)
+        && typeof providers.structureGenerator === 'function';
   const pending = { tasks: 0, stateRequests: 0, consolidation: 0 };
   const completed = { tasks: 0, stateRequests: 0, consolidation: 0 };
   let allPending = 0, failures = 0, deferredTasks = 0;
@@ -1039,7 +716,7 @@ export function maintenanceWorkStatus(status, providers = {}, { lane = 'all' } =
     }
     if (typeof providers.structureGenerator === 'function') {
       completed.consolidation = Number(status.consolidationRuns?.completed || 0);
-      failures += Number(status.consolidationRuns?.failed || 0);
+      failures += Number(status.consolidationRuns?.failed || 0) + Number(status.consolidationRuns?.incomplete || 0);
     }
   }
   return { pending, total: Object.values(pending).reduce((sum, value) => sum + value, 0),

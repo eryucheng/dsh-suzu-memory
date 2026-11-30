@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
 
+import { generatePlannedStructureSummaries } from '../src/summary-service.mjs';
 import { readUsageEvents } from "@suzu-memory/usage-ledger";
 import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
 import { runSemanticTaskMaintenance } from '@suzu-memory/maintenance';
@@ -22,14 +23,83 @@ import {
   buildStructureGenerationInput,
   planMemoryConsolidation,
   processPlannedConsolidationRuns,
-  proposeSubjectAttributionForMemory,
-  proposeSubjectAttributionsBatch,
   proposeRelationsForBatch,
   proposeStructuresForBatch,
   runMemoryConsolidation,
   prepareStructureGeneration,
   runBudgetedMemoryParts,
 } from "../src/index.mjs";
+
+test('organization keeps stable people distinct across extraction requests and worlds', async t => {
+  const { repository, database } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const user = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '来客' }).entity;
+  const assistant = repository.ensureActorEntity({ agentId, actorRole: 'agent', actorKey: 'assistant', displayName: '助手' }).entity;
+  const world = { reality: 'fictional', worldId: 'story', worldFrame: 'fictional' };
+  const character = repository.upsertEntity({ agentId, kind: 'person', canonicalName: '来客', metadata: { world } });
+  for (const [id, person, scope] of [['one', user, {}], ['two', assistant, {}], ['story', character, world]]) {
+    repository.upsertMemory({ agentId, id, kind: 'event', layer: 'episodic', ...scope,
+      content: { text: '人物收好了桌椅。P2-Max', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: person.id }] } });
+  }
+  const combined = JSON.parse(prepareStructureGeneration({ agentId, repository, memoryIds: ['one', 'two', 'story'],
+    snapshotOptions: { discoverContainers: false } }).request.modelInput);
+  const refs = combined.memories.map(row => row.content.match(/^⟦(P\d+)⟧收好了桌椅。P2-Max$/u)?.[1]);
+  assert.equal(new Set(refs).size, 3);
+  assert.ok(refs.every(ref => combined.people[ref]));
+  assert.deepEqual(combined.relationships, []);
+  const groups = ['episode', 'topic'].map(kind => ({ kind, memberIds: ['one', 'two'] }));
+  const applied = [], failures = [];
+  await generatePlannedStructureSummaries({ agentId, repository, groups, generator: async request => {
+    const input = JSON.parse(request.modelInput);
+    const [userRef, agentRef] = input.memories.map(row => row.content.match(/^⟦(P\d+)⟧/u)[1]);
+    for (const group of input.groups) {
+      assert.deepEqual(new Set(Object.keys(group.people)), new Set([userRef, agentRef]));
+      assert.deepEqual(group.relationships, []);
+    }
+    return { output: { group1: { title: '收拾', content: '⟦' + userRef + '⟧和⟦' + agentRef + '⟧收拾了桌椅。' },
+      group2: { title: '桌椅', content: '⟦' + userRef + '⟧负责桌椅。' } } };
+  }, onSummary: (_group, summary) => applied.push(summary), onFailure: (_group, error) => failures.push(error) });
+  assert.deepEqual(failures, []);
+  assert.equal(applied.length, 2);
+  assert.deepEqual(applied[0].content.personSpans.map(span => span.entity_id), [user.id, assistant.id]);
+  assert.deepEqual(applied[1].content.personSpans.map(span => span.entity_id), [user.id]);
+});
+
+test('group summaries reject another group’s number and repair only that group in a fresh scope', async t => {
+  const { repository, database } = fixture(), agentId = 'agent-test';
+  t.after(() => database.close());
+  const user = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '读者' }).entity;
+  const assistant = repository.ensureActorEntity({ agentId, actorRole: 'agent', actorKey: agentId, displayName: '助手' }).entity;
+  const remember = (id, suffix, entity) => repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic',
+    content: { text: '人物' + suffix, personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: entity.id }] } });
+  remember('booking', '订了票。', user);
+  remember('check-in', '去取票。', user);
+  remember('device', '记录了商品 P20、P2P、P2-Max、P2‑Max。', assistant);
+  remember('product', '整理了说明。', assistant);
+  const groups = [{ kind: 'episode', memberIds: ['booking', 'check-in'] }, { kind: 'topic', memberIds: ['device', 'product'] }];
+  const completed = new Map(), failures = [], calls = [];
+  await generatePlannedStructureSummaries({ repository, agentId, groups, generator: async request => {
+    calls.push(request.schemaName);
+    const input = JSON.parse(request.modelInput ?? request.input);
+    if (input.groups) {
+      assert.equal(input.memories.find(row => row.content.includes('商品')).content, '⟦P2⟧记录了商品 P20、P2P、P2-Max、P2‑Max。');
+      return { output: {
+        group1: { title: '取票', content: '⟦P2⟧去取票。' },
+        group2: { title: '商品说明', content: '⟦P2⟧记录商品 P20、P2P、P2-Max。' },
+      } };
+    }
+    assert.match(input.previousResultProblem, /P2/u);
+    assert.deepEqual(input.members.map(row => row.content), ['⟦P1⟧订了票。', '⟦P1⟧去取票。']);
+    return { output: { title: '取票', content: '⟦P1⟧取到了票。' } };
+  }, onSummary: (group, summary) => completed.set(group.kind, summary), onFailure: (_group, error) => failures.push(error) });
+  assert.deepEqual(failures, []);
+  assert.deepEqual(calls, ['memory-structure-summary-batch-v1', 'memory-structure-summary-v1']);
+  assert.equal(completed.get('episode').content.text, '用户取到了票。');
+  assert.deepEqual(completed.get('episode').content.personSpans.map(span => span.entity_id), [user.id]);
+  assert.equal(completed.get('topic').content.text, '助手记录商品 P20、P2P、P2-Max。');
+  assert.deepEqual(completed.get('topic').content.personSpans.map(span => span.entity_id), [assistant.id]);
+});
 
 test('attachment repair sends surviving evidence and completes the superseded background task', async t => {
   const { database, repository, topic } = fixture();
@@ -98,12 +168,16 @@ test('failed combined-attachment summary is billed and retry preserves one compl
   const first = await readUsageEvents(usageLedgerPath);
   assert.equal(first.events.length, 2);
   assert.equal(first.events.filter(row => row.requestId === 'failed-summary').length, 1);
+  assert.equal(first.events.find(row => row.requestId === 'failed-summary').feature, 'memory-structure-summary');
   assert.equal(first.events.reduce((sum, row) => sum + row.usage.prompt_tokens, 0), 69);
   const result = await proposeStructuresForBatch(args);
   assert.equal(result.status, 'proposed'); assert.equal(result.proposed.length, 1);
   assert.deepEqual(repository.listTopicMembers({ agentId: 'agent-test', topicId: topic.id }).map(row => row.id).sort(), ['batch-dinner', 'batch-museum', 'later']);
   assert.match(repository.getMemory(topic.id).content, /rocket launches/);
-  assert.equal((await readUsageEvents(usageLedgerPath)).events.length, 4);
+  const { events } = await readUsageEvents(usageLedgerPath);
+  assert.equal(events.length, 4);
+  assert.deepEqual(events.filter(row => row.feature === 'memory-structure-summary').map(row => row.requestId), ['failed-summary', 'successful-summary']);
+  assert.deepEqual(events.filter(row => row.feature === 'memory-structure-proposal').map(row => row.requestId), ['grouping-0', 'grouping-1']);
 });
 
 test('one batch updates a shared container from all new members, or keeps rejected work pending', async t => {
@@ -208,10 +282,13 @@ test('structure generation groups undated evidence and evidence with only one kn
         generator: async request => {
           calls++;
           assertMemoryTaskRequest(request);
-          const output = {proposals: [{operation: 'create', kind, title: 'Trip',
+          const material = JSON.parse(request.modelInput);
+          assert.equal(request.modelSchema.properties.attachments.type, 'null');
+          const output = request.decodeOutput({ creations: [{ kind, title: 'Trip',
             content: language === 'zh' ? '林为徒步旅行准备装备并预订营地。' : 'Lin prepared equipment and booked a campsite for the hiking trip.',
             subjectRole: 'unknown', subjectKey: '',
-            memberIds: ids, actorRoles: [], confidence: 0.9, rationale: 'The records describe the same trip.'}]};
+            firstMemberId: material.memories[0].id, secondMemberId: material.memories[1].id, additionalMemberIds: [],
+            actorRoles: [], confidence: 0.9, rationale: 'The records describe the same trip.' }], attachments: null });
           validateMemoryTaskOutput(request, output);
           return {output};
         }});
@@ -264,7 +341,7 @@ test('attachment uses the same structure call to refresh its summary and rejects
         subjectRole: 'unknown', subjectKey: '', memberIds: ['new-member'], actorRoles: [], confidence: 0.9, rationale: 'stale'}]}};
     }});
   assert.equal(stale.proposed.length, 0);
-  assert.match(stale.rejected[0].error, /changed after generation/);
+  assert.equal(stale.rejected[0].category, 'stale-input');
   assert.equal(repository.getMemory(topic.id).content, '用户修订的主题概述。');
   assert.equal(repository.listTopicMembers({agentId: 'agent-test', topicId: topic.id}).length, 2);
 });
@@ -297,194 +374,9 @@ test('organization requests keep semantic material and leave local bookkeeping i
       }
       assert.deepEqual(material[key === 'currentMemories' ? 'memories' : key], value, key);
     }
-    assert.ok(snapshot.inputPolicy);
     assert.equal(snapshot.batchId, 'local-audit-batch');
     assert.equal(JSON.stringify(snapshot), original);
   }
-});
-
-function subjectAttributionFixture() {
-  const database = closeAfterTests(openMemoryDatabase(":memory:"));
-  const repository = new MemoryRepository(database);
-  const source = repository.upsertSource({
-    agentId: "agent-test",
-    sourceKind: "conversation",
-    externalId: "subject-source-1",
-    occurredAt: "2026-07-04T02:00:00.000Z",
-    speaker: "User",
-    content: "我今天去了科技馆，还看了机器人展。",
-    metadata: { privatePath: "C:/private/conversation.jsonl" },
-  });
-  const memory = repository.upsertMemory({
-    id: "legacy-unknown-subject",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    content: "2026年7月4日去科技馆看了机器人展。",
-    subjectRole: "unknown",
-    evidenceMode: "imported",
-  });
-  repository.linkSource(memory.id, source.id, "evidence", {
-    authority: "legacy_unknown",
-    provenance: "test",
-  });
-  return {
-    database,
-    repository,
-    source,
-    memory,
-    allowedActors: [
-      { role: "user", key: "user", name: "用户" },
-      { role: "agent", key: "agent-test", name: "Agent" },
-    ],
-  };
-}
-
-test("creates only a pending bounded subject attribution proposal", async () => {
-  const { database, repository, source, memory, allowedActors } = subjectAttributionFixture();
-  const directory = createTestDirectory(path.join(os.tmpdir(), "suzu-subject-attribution-"));
-  const ledgerPath = path.join(directory, "cost-ledger", "events.jsonl");
-  let received = null;
-  const result = await proposeSubjectAttributionForMemory({
-    repository,
-    agentId: "agent-test",
-    memoryId: memory.id,
-    allowedActors,
-    usageLedgerPath: ledgerPath,
-    generator: async (request) => {
-      received = request;
-      return {
-        output: {
-          decision: "propose",
-          subjectRole: "user",
-          subjectKey: "user",
-          sourceIds: [source.id],
-          actorRoles: [{
-            role: "experiencer",
-            actorRole: "user",
-            actorKey: "user",
-            isPrimary: true,
-            confidence: 0.98,
-            sourceIds: [source.id],
-          }],
-          confidence: 0.96,
-          rationale: "第一人称原话直接说明用户是经历者。",
-        },
-        model: "fake-model",
-        requestId: "request-1",
-        usage: { inputTokens: 120, outputTokens: 40 },
-        metadata: { provider: "fake-provider" },
-      };
-    },
-  });
-  assert.equal(result.status, "proposed");
-  assert.equal(result.proposal.review_state, "pending");
-  assert.equal(repository.getMemory(memory.id).subject_role, "unknown");
-  assert.equal(received.schemaName, "memory-subject-attribution-v1");
-  const sent = JSON.parse(received.input);
-  assert.equal(sent.memory.content, memory.content);
-  assert.deepEqual(sent.sources.map(({ id, speaker, content }) => ({ id, speaker, content })),
-    [{ id: source.id, speaker: 'User', content: source.content }]);
-  assert.deepEqual(new Set(sent.allowedActors.map(({ role, key, name }) => JSON.stringify({ role, key, name }))),
-    new Set(allowedActors.map(({ role, key, name }) => JSON.stringify({ role, key, name }))));
-  assert.doesNotMatch(received.input, /private\/conversation/u);
-  const ledger = await readUsageEvents(ledgerPath);
-  assert.equal(ledger.events.length, 1);
-  assert.equal(ledger.events[0].feature, "memory-subject-attribution");
-  database.close();
-});
-
-test("lets the subject attribution specialist abstain without writing a proposal", async () => {
-  const { database, repository, memory, allowedActors } = subjectAttributionFixture();
-  const result = await proposeSubjectAttributionForMemory({
-    repository,
-    agentId: "agent-test",
-    memoryId: memory.id,
-    allowedActors,
-    generator: async () => ({
-      output: {
-        decision: "abstain",
-        subjectRole: "",
-        subjectKey: "",
-        sourceIds: [],
-        actorRoles: [],
-        confidence: 0.2,
-        rationale: "来源中的指代不足以确认事件主人。",
-      },
-    }),
-  });
-  assert.equal(result.status, "abstained");
-  assert.equal(repository.listSubjectAttributionProposals("agent-test").length, 0);
-  assert.equal(repository.getMemory(memory.id).subject_role, "unknown");
-  database.close();
-});
-
-test("bounds subject attribution batches and isolates a failed memory", async () => {
-  const { database, repository, memory, allowedActors } = subjectAttributionFixture();
-  const secondSource = repository.upsertSource({
-    agentId: "agent-test",
-    sourceKind: "conversation",
-    externalId: "subject-source-2",
-    speaker: "User",
-    content: "我以前反复读过这套科幻小说。",
-  });
-  const secondMemory = repository.upsertMemory({
-    id: "legacy-unknown-reading",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    content: "过去反复阅读过一套科幻小说。",
-    subjectRole: "unknown",
-    evidenceMode: "imported",
-  });
-  repository.linkSource(secondMemory.id, secondSource.id, "evidence", {
-    authority: "legacy_unknown",
-    provenance: "test",
-  });
-  const generator = async ({ input }) => {
-    const snapshot = JSON.parse(input);
-    const sourceId = snapshot.sources[0].id;
-    return {
-      output: {
-        decision: "propose",
-        subjectRole: "user",
-        subjectKey: "user",
-        sourceIds: [sourceId],
-        actorRoles: [{
-          role: "experiencer",
-          actorRole: "user",
-          actorKey: "user",
-          isPrimary: true,
-          confidence: 0.9,
-          sourceIds: [sourceId],
-        }],
-        confidence: 0.9,
-        rationale: "第一人称直接证据。",
-      },
-    };
-  };
-  const result = await proposeSubjectAttributionsBatch({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [memory.id, "missing-memory", secondMemory.id, "truncated-memory"],
-    maximumMemories: 3,
-    allowedActors,
-    generator,
-  });
-  assert.equal(result.status, "completed-with-failures");
-  assert.equal(result.selected, 3);
-  assert.equal(result.truncated, 1);
-  assert.deepEqual(result.counts, { proposed: 2, failed: 1 });
-  assert.equal(repository.listSubjectAttributionProposals("agent-test").length, 2);
-  await assert.rejects(() => proposeSubjectAttributionsBatch({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [memory.id],
-    maximumMemories: 0,
-    allowedActors,
-    generator,
-  }), /maximumMemories/u);
-  database.close();
 });
 
 test("builds a bounded proposal snapshot without raw evidence or metadata", () => {
@@ -502,7 +394,6 @@ test("builds a bounded proposal snapshot without raw evidence or metadata", () =
   ]);
   assert.equal(snapshot.candidateContainers.length, 1);
   assert.equal(snapshot.candidateContainers[0].id, topic.id);
-  assert.equal(snapshot.inputPolicy.includesRawUtterances, false);
   assert.match(JSON.stringify(snapshot), /航天兴趣/u);
   assert.doesNotMatch(JSON.stringify(snapshot), /绝不能发送/u);
   assert.doesNotMatch(JSON.stringify(snapshot), /private\/transcript/u);
@@ -512,6 +403,22 @@ test("builds a bounded proposal snapshot without raw evidence or metadata", () =
     memoryIds: ["missing-memory"],
   }), /must exist for the same Agent/u);
   database.close();
+});
+
+test('conflicting primary subjects are rejected before persistence without retrying valid siblings', async t => {
+  const { database, repository } = fixture(); t.after(() => database.close());
+  const valid = { operation: 'create', kind: 'episode', title: 'Museum visit and dinner', content: 'The pair visited the museum and ate dinner.',
+    memberIds: ['batch-museum', 'batch-dinner'], subjectRole: 'shared', subjectKey: 'agent-test:user', actorRoles: [],
+    confidence: 0.9, rationale: 'The same outing.' };
+  const conflicting = { ...valid, actorRoles: [{ role: 'subject', actorRole: 'user', actorKey: 'user', isPrimary: true, confidence: 1 }] };
+  assert.throws(() => proposeMemoryStructure(repository, { ...conflicting, agentId: 'agent-test' }),
+    { code: 'MEMORY_STRUCTURE_INVALID_SUBJECT' });
+  const report = await proposeStructuresForBatch({ repository, agentId: 'agent-test', memoryIds: valid.memberIds,
+    generator: async () => ({ output: { proposals: [conflicting, valid] } }) });
+  assert.equal(report.status, 'proposed'); assert.equal(report.proposed.length, 1);
+  assert.equal(report.rejected.length, 1); assert.ok(!report.rejected[0].retryable);
+  assert.doesNotMatch(report.rejected[0].error, /UNIQUE constraint/);
+  assert.equal(repository.listStructureProposals('agent-test').length, 1);
 });
 
 test("records only pending create and attach proposals with metered fake generation", async () => {
@@ -749,7 +656,6 @@ test("builds a bounded causal snapshot with source evidence but no paths or meta
   assert.deepEqual(snapshot.sourceRecords.map((source) => source.id), [directSource.id]);
   assert.match(snapshot.sourceRecords[0].content, /因为突然下大雨/u);
   assert.doesNotMatch(JSON.stringify(snapshot), /private[\\/]transcript|private[\\/]memory/u);
-  assert.equal(snapshot.inputPolicy.modelCannotWriteEdges, true);
   database.close();
 });
 
@@ -817,8 +723,8 @@ test("turns generated causes into pending proposals without writing graph edges"
     fromMemoryId: "relation-rain",
     toMemoryId: "relation-cancel",
     relation: "causes",
-  }), null);
-  assert.equal(received.schemaName, "memory-relation-proposals-v1");
+  }).id, result.proposed[0].result_edge_id);
+  assert.equal(received.schemaName, "memory-relation-proposals-v2");
   assert.equal(received.schema.type, "object");
   assert.match(received.input, /因为突然下大雨/u);
   const ledger = await readUsageEvents(ledgerPath);
@@ -1153,14 +1059,14 @@ test("retrospective consolidation materializes reviewable groups and leaves caus
   assert.equal(repository.listStructureProposals("agent-test")[0].review_state, "pending");
   assert.equal(repository.listRelationProposals("agent-test")[0].review_state, "pending");
   assert.equal(Number(database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count), beforeNodes + 1);
-  assert.equal(Number(database.prepare("SELECT COUNT(*) AS count FROM memory_edges").get().count), beforeEdges + 2);
+  assert.equal(Number(database.prepare("SELECT COUNT(*) AS count FROM memory_edges").get().count), beforeEdges + 3);
   assert.equal(repository.listMemories("agent-test", { kinds: ["episode"] }).total, 1);
   assert.equal(repository.findEdge({
     agentId: "agent-test",
     fromMemoryId: "old-heavy-rain",
     toMemoryId: "new-cancel",
     relation: "causes",
-  }), null);
+  }).id, result.relations.proposed[0].result_edge_id);
 
   let rerunCalls = 0;
   const rerun = await runMemoryConsolidation({
@@ -1182,7 +1088,7 @@ test("combines retrospective structure and relation generation into one provider
   const calls = [];
   const generator = async (request) => {
     calls.push(request);
-    assert.equal(request.schemaName, "memory-consolidation-combined-v1");
+    assert.equal(request.schemaName, "memory-consolidation-combined-v2");
     assert.deepEqual(request.combinedOutputs, ["structure", "relations"]);
     assert.equal(request.schema.properties.structure.properties.proposals.maxItems, 31);
     assert.equal(request.schema.properties.relations.properties.proposals.maxItems, 43);
@@ -1466,6 +1372,60 @@ test("processes a bounded planned batch, retries failures, and keeps later runs 
   database.close();
 });
 
+
+test('real spaces can share an episode and topic through creation and subsequent attachment', async t => {
+  const { database, repository } = fixture();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const initialIds = ['batch-museum', 'batch-dinner'];
+  const insert = (id, worldId, worldFrame, content, eventStart, reality = 'real') => repository.upsertMemory({
+    id, agentId, kind: 'event', layer: 'episodic', worldId, worldFrame, reality, content, eventStart,
+  });
+  insert(initialIds[0], 'studio', 'physical', 'Lin visited the space exhibit.', '2026-07-11T03:00:00Z');
+  insert(initialIds[1], 'friends', 'relational', 'Lin discussed the exhibit over dinner.', '2026-07-11T10:00:00Z');
+  const later = insert('shared-photos', 'club', 'unknown', 'Lin shared the exhibit photos with the club.', '2026-07-12T10:00:00Z');
+  const kinds = ['topic', 'episode'];
+  const proposal = { title: 'Visit to the space exhibit', content: 'Lin visited the exhibit and discussed it over dinner.',
+    subjectRole: 'unknown', subjectKey: '', actorRoles: [], confidence: 0.9, rationale: 'Two parts of the same outing.' };
+  const created = await proposeStructuresForBatch({ repository, agentId, memoryIds: initialIds,
+    generator: async () => ({ output: { proposals: kinds.map(kind => ({ ...proposal, kind,
+      operation: 'create', targetMemoryId: '', memberIds: initialIds,
+    })) } }),
+  });
+  assert.deepEqual(created.rejected, []);
+  assert.equal(created.proposed.length, 2);
+  assert.ok(created.proposed.every(item => item.review_state === 'pending'));
+  const containers = created.proposed.map(item => repository.getMemory(item.result_memory_id));
+  const content = 'Lin visited the exhibit, discussed it over dinner, and shared photos with the club.';
+  const attached = await proposeStructuresForBatch({ repository, agentId, memoryIds: [later.id],
+    nearbyContainerIds: containers.map(item => item.id), generator: async request => {
+      if (request.schemaName === 'memory-structure-summary-v1') {
+        const input = JSON.parse(request.input);
+        assert.equal(input.previousSummary.content, proposal.content);
+        assert.deepEqual(input.newMembers.map(memory => memory.content), [later.content]);
+        return { output: { title: proposal.title, content } };
+      }
+      return { output: { proposals: containers.map(item => ({
+        ...proposal, content, kind: item.kind, operation: 'attach', targetMemoryId: item.id, memberIds: [later.id],
+      })) } };
+    },
+  });
+  assert.deepEqual(attached.rejected, []);
+  assert.equal(attached.proposed.length, 2);
+  const episode = containers.find(item => item.kind === 'episode');
+  const topic = containers.find(item => item.kind === 'topic');
+  const members = [repository.listEpisodeMembers({ agentId, episodeId: episode.id }), repository.listTopicMembers({ agentId, topicId: topic.id })];
+  for (const rows of members) assert.deepEqual(rows.map(item => item.id).sort(), [...initialIds, later.id].sort());
+  assert.equal(repository.getMemory(episode.id).event_end, later.event_start);
+
+  const story = insert('story-visit', 'story-a', 'fictional', 'The hero visited the exhibit in the novel.', '2026-07-11T03:00:00Z', 'fictional');
+  const otherStory = insert('other-visit', 'story-b', 'fictional', 'A different novel also includes an exhibit.', '2026-07-11T03:00:00Z', 'fictional');
+  const storyTopic = repository.upsertTopic({ agentId, title: 'First novel', content: story.content,
+    worldId: story.world_id, worldFrame: story.world_frame, reality: story.reality });
+  repository.linkMemoryToTopic({ agentId, memoryId: story.id, topicId: storyTopic.id });
+  assert.throws(() => repository.linkMemoryToTopic({ agentId, memoryId: otherStory.id, topicId: storyTopic.id }), /world scope/u);
+  assert.deepEqual(repository.listTopicMembers({ agentId, topicId: storyTopic.id }).map(item => item.id), [story.id]);
+});
 
 test('generated structures retain the nondefault world carried by their snapshot members', async () => {
   const { database, repository } = fixture();

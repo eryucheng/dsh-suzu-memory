@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { databaseInfo, inputEventContentHash, MemoryRepository, openMemoryDatabase } from "@suzu-memory/core";
+import { databaseInfo, inputEventContentHash, MemoryRepository, openMemoryDatabase, sqliteFilePath } from "@suzu-memory/core";
 
 const BACKUP_FORMAT = "suzu-memory-sqlite-backup-v1";
 
@@ -169,7 +169,7 @@ export function createDatabaseBackup({
   try {
     const repository = new MemoryRepository(database);
     database.exec("PRAGMA wal_checkpoint(FULL)");
-    database.exec(`VACUUM INTO ${sqlString(temporaryPath)}`);
+    database.exec(`VACUUM INTO ${sqlString(sqliteFilePath(temporaryPath))}`);
     repository.sourceEpoch.assert();
   } finally {
     closeDatabase(database);
@@ -211,7 +211,7 @@ function snapshotDatabaseReadOnly(sourcePath, destinationPath) {
     // VACUUM INTO reads the source's current WAL state while writing only the
     // staged destination. This is safer than copying a live .db file and it
     // never mutates the file the user selected.
-    sourceDatabase.exec(`VACUUM INTO ${sqlString(destinationPath)}`);
+    sourceDatabase.exec(`VACUUM INTO ${sqlString(sqliteFilePath(destinationPath))}`);
   } finally {
     closeDatabase(sourceDatabase);
   }
@@ -340,7 +340,7 @@ function rebindAgentScope(database, { sourceAgentId, targetAgentId }) {
     // Deferring them lets every scoped table move in one atomic transaction.
     database.exec("PRAGMA defer_foreign_keys = ON");
     for (const { table, columns } of tables) {
-      if (!columns.some((column) => column.name === "agent_id")) continue;
+      if (table === "association_graph_changes" || !columns.some((column) => column.name === "agent_id")) continue;
       const quotedTable = sqlIdentifier(table);
       const quotedAgentId = sqlIdentifier("agent_id");
       database.prepare(`
@@ -370,6 +370,12 @@ function rebindAgentScope(database, { sourceAgentId, targetAgentId }) {
       const participantsJson = JSON.stringify(participants);
       if (hash !== input.input_hash || participantsJson !== input.participants_json) updateInput.run(hash, participantsJson, input.id, target);
     }
+    // Rebinding edges can already have queued the same changes under the target Agent.
+    database.prepare(`
+      INSERT OR IGNORE INTO association_graph_changes (agent_id, scope, value)
+      SELECT ?, scope, value FROM association_graph_changes WHERE agent_id = ?
+    `).run(target, source);
+    database.prepare("DELETE FROM association_graph_changes WHERE agent_id = ?").run(source);
     for (const trigger of immutableTriggers) database.exec(trigger.sql);
     const violations = database.prepare("PRAGMA foreign_key_check").all();
     if (violations.length) {

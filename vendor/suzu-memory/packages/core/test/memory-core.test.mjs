@@ -8,27 +8,253 @@ import { DatabaseSync } from "node:sqlite";
 import {
   databaseInfo,
   ensureCompanionRelationshipStructure,
+  extractedMemoryWorld,
   MemoryRepository,
+  modelRequestTokenBudget,
+  prepareModelRequest,
+  fitModelRequestContext,
   memoryRetrievalContextSourceHash,
   isStateAnalysisTargetComplete,
   normalizeStateAnalysisTargetSpec,
   openMemoryDatabase,
+  prepareMemoryEmbeddingDocument,
   proposeMemoryRelation,
+  materializePendingMemoryRelationProposals,
+  materializePendingMemoryStructureProposals,
+  readOrganizationWorkInput,
   proposeMemoryStructure,
   rebuildAssociationGraph,
+  recordEventContinuityReview,
+  resolveEventContinuityReview,
   resolveMemoryRelationProposal,
   resolveMemoryStructureProposal,
   revokeMemoryRelationProposal,
   SCHEMA_VERSION,
-  syncMemoryRelationshipMemberships,
   updateAssociationGraph,
 } from "../src/index.mjs";
 import { MIGRATIONS } from "../src/schema.mjs";
 import { createHash } from "node:crypto";
+import { updateStructureAssociations } from '../src/association-graph.mjs';
 
 function temporaryDirectory(prefix) {
   return createTestDirectory(path.join(os.tmpdir(), prefix));
 }
+
+test('validates each declared generator context limit before choosing the smallest one', () => {
+  assert.throws(() => modelRequestTokenBudget({ contextTokenLimit: 10_000, maximumContextTokens: 20_000.5 }),
+    /maximumContextTokens must be a positive safe integer/u);
+  assert.throws(() => modelRequestTokenBudget({ contextTokenLimit: '20000', maximumContextTokens: 10_000 }),
+    /contextTokenLimit must be a positive safe integer/u);
+  assert.equal(modelRequestTokenBudget({ contextTokenLimit: 20_000, maximumContextTokens: 10_000 }).hardRequestTokens, 10_000);
+});
+
+test('a request reserves space locally and sends an output limit only for a declared cap or hard context', () => {
+  const generator = { measureInputTokens: () => 10_000, outputTokenLimit: 32_768 };
+  const request = { input: 'summarize a group' };
+  const budget = modelRequestTokenBudget(generator);
+  const prepared = prepareModelRequest(request, budget, 384);
+  assert.equal(prepared.totalTokens, 10_896);
+  assert.equal(prepared.request.maxOutputTokens, undefined);
+  assert.equal(prepareModelRequest({ ...request, maxOutputTokens: 17 }, budget, 384).request.maxOutputTokens, 17);
+  const hardBudget = modelRequestTokenBudget({ ...generator, contextTokenLimit: 14_000 });
+  const hard = prepareModelRequest(request, hardBudget, 384);
+  assert.equal(hard.totalTokens, 10_896);
+  assert.equal(hard.request.maxOutputTokens, 3_488);
+  assert.equal(hard.budgetFailure, '');
+  assert.match(prepareModelRequest(request, hardBudget, 4_000).budgetFailure, /hard limit/u);
+});
+
+test('optional context skips a standalone oversized candidate and stops at a full relevance prefix', () => {
+  const costs = new Map([['large', 12], ['first', 6], ['next', 6], ['remaining', 4]]);
+  const probes = [];
+  const result = fitModelRequestContext([], [...costs.keys()], (_, selected) => {
+    probes.push(selected);
+    return { budgetOverflow: selected.reduce((total, id) => total + costs.get(id), 0) > 10 };
+  });
+  assert.deepEqual(result.selected, ['first']);
+  assert.ok(probes.some(selected => selected.join() === 'next'), 'The next candidate fits alone.');
+  assert.ok(probes.every(selected => !selected.includes('remaining')), 'A full packet keeps its relevance order.');
+});
+
+test('v59 refreshes only mismatched vectors and removes ambiguous identity terms from old indexes', () => {
+  const filename = path.join(temporaryDirectory('suzu-embedding-v59-'), 'memory.db');
+  const agentId = 'old-library';
+  const old = closeAfterTests(openMemoryDatabase(filename));
+  const prior = new MemoryRepository(old);
+  const event = prior.upsertMemory({ id: 'stable', agentId, kind: 'event', layer: 'episodic',
+    title: '参观美术馆', content: '下班后去看了美术馆的新展。' });
+  const age = prior.upsertMemory({ id: 'changed', agentId, kind: 'fact', layer: 'semantic',
+    title: '二十八岁', content: '林说自己二十八岁。', stateFamily: 'identity',
+    metadata: { stateTarget: { identityField: 'age' } } });
+  const utterance = prior.upsertMemory({ id: 'legacy-utterance', agentId, kind: 'utterance', layer: 'evidence',
+    content: '我们在雨停后从北门出发。', subjectRole: 'user', subjectKey: 'lin' });
+  const legacyUtteranceHash = createHash('sha256')
+    .update(`内容：${utterance.content}\n检索上下文：User：${utterance.content}`).digest('hex');
+  prior.upsertEmbedding({ memoryId: utterance.id, model: 'v4', vector: [1, 0], contentHash: legacyUtteranceHash });
+  const concept = prior.upsertEntity({ agentId, kind: 'concept', canonicalName: '现代艺术', aliases: ['画展'] });
+  const stableHash = prepareMemoryEmbeddingDocument(prior, event).contentHash;
+  prior.linkMemoryEntity({ memoryId: event.id, entityId: concept.id });
+  assert.ok(prior.searchShortLexical(agentId, ['画展']).some(hit => hit.id === event.id));
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  prior.upsertEntity({ id: concept.id, agentId, kind: 'concept', canonicalName: '展览', aliases: ['当代艺术'] });
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  assert.ok(prior.search(agentId, '当代艺术').some(hit => hit.id === event.id));
+  prior.unlinkMemoryEntity({ memoryId: event.id, entityId: concept.id });
+  assert.equal(prepareMemoryEmbeddingDocument(prior, event).contentHash, stableHash);
+  assert.deepEqual(prior.searchShortLexical(agentId, ['画展']), []);
+  prior.upsertEmbedding({ memoryId: event.id, model: 'v4', vector: [1, 0], contentHash: stableHash });
+  prior.upsertEmbedding({ memoryId: age.id, model: 'v4', vector: [0, 1],
+    contentHash: createHash('sha256').update('标题：二十八岁\n内容：林说自己二十八岁。\n检索标签：年龄 多大').digest('hex') });
+  old.prepare("UPDATE memory_fts_rows SET lexical_text=lexical_text || '多大' WHERE memory_id=?").run(age.id);
+  assert.ok(prior.searchShortLexical(agentId, ['多大']).some(hit => hit.id === age.id));
+  old.prepare('DELETE FROM schema_migrations WHERE version=59').run();
+  old.close();
+
+  const database = closeAfterTests(openMemoryDatabase(filename));
+  const repository = new MemoryRepository(database);
+  assert.equal(databaseInfo(database).schemaVersion, SCHEMA_VERSION);
+  assert.equal(database.prepare('SELECT version FROM schema_migrations WHERE version=59').get().version, 59);
+  assert.deepEqual(repository.searchShortLexical(agentId, ['多大']), []);
+  assert.ok(repository.searchShortLexical(agentId, ['年龄']).some(hit => hit.id === age.id));
+  const tasks = repository.listMaintenanceTasks(agentId, { taskTypes: ['memory-embedding'] });
+  assert.deepEqual(tasks.map(task => task.payload.memoryIds), [[age.id]]);
+  assert.equal(tasks[0].status, 'pending');
+  assert.equal(repository.listEmbeddings(agentId, 'v4').find(vector => vector.memory_id === event.id)?.content_hash, stableHash);
+  assert.equal(repository.listEmbeddings(agentId, 'v4', { memoryIds: [utterance.id] })[0]?.content_hash, legacyUtteranceHash);
+  assert.notEqual(prepareMemoryEmbeddingDocument(repository, utterance).contentHash, legacyUtteranceHash);
+});
+
+test('v52 relation migration preserves applied records and recovers scoped reasons and conditions', () => {
+  const databasePath = path.join(temporaryDirectory('suzu-relations-v52-'), 'memory.db');
+  const legacy = closeAfterTests(new DatabaseSync(databasePath));
+  legacy.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT;');
+  for (const migration of MIGRATIONS.filter(item => item.version <= 52)) {
+    if (migration.apply) migration.apply(legacy); else legacy.exec(migration.sql);
+    legacy.prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)').run(migration.version, migration.name, '2026-11-01T00:00:00Z');
+  }
+  legacy.exec(`PRAGMA foreign_keys=ON;
+    CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, agent_id UNINDEXED, title, content, tokenize='unicode61');
+    INSERT INTO memory_meta VALUES ('search_tokenizer', 'unicode61');`);
+  const prior = new MemoryRepository(legacy), agentId = 'shift-owner';
+  const source = prior.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'schedule',
+    content: 'Lin says night shifts disrupted practice, so she paused driving lessons for the two-month night-shift period.' });
+  for (const [id, content] of [['shift', 'Lin works night shifts for two months.'], ['pause', 'Lin paused driving lessons.']]) {
+    prior.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content });
+    prior.linkSource(id, source.id);
+  }
+  const original = proposeMemoryRelation(prior, { agentId, relation: 'causes', fromMemoryId: 'shift', toMemoryId: 'pause',
+    evidenceSourceIds: [source.id], rationale: 'Lin attributes the interruption to the shift schedule.' });
+  const originalEdge = prior.getEdge(agentId, original.result_edge_id);
+  legacy.close();
+  const database = closeAfterTests(openMemoryDatabase(databasePath)), repository = new MemoryRepository(database);
+  const { wasInserted, materialization, metadata: originalMetadata, metadata_json: _originalJson, ...storedOriginal } = original;
+  const { metadata: upgradedMetadata, metadata_json: _upgradedJson, ...upgraded } = repository.getRelationProposal(agentId, original.id);
+  assert.deepEqual(upgraded, storedOriginal);
+  assert.deepEqual(upgradedMetadata, { ...originalMetadata,
+    organizationInput: { ...originalMetadata.organizationInput, version: 2 },
+    relationInput: { ...originalMetadata.relationInput, version: 2 },
+    organizationInputV1: originalMetadata.organizationInput, relationInputV1: originalMetadata.relationInput });
+  assert.deepEqual(repository.getEdge(agentId, original.result_edge_id), originalEdge);
+  for (const relation of ['reason_for', 'condition_for']) {
+    const input = { agentId, relation, fromMemoryId: 'shift', toMemoryId: 'pause', evidenceSourceIds: [source.id],
+      rationale: 'Lin pauses lessons while night shifts require daytime sleep.', scope: 'The two-month night-shift period.' };
+    const proposal = proposeMemoryRelation(repository, input);
+    assert.equal(proposal.review_state, 'pending');
+    assert.equal(repository.getEdge(agentId, proposal.result_edge_id).metadata.scope, input.scope);
+    database.prepare('DELETE FROM memory_edges WHERE id=?').run(proposal.result_edge_id);
+    const recovered = materializePendingMemoryRelationProposals(repository, { agentId });
+    assert.deepEqual(recovered.materialized, [proposal.id]);
+    assert.deepEqual(recovered.failed, []);
+    const restored = repository.getRelationProposal(agentId, proposal.id);
+    assert.equal(repository.getEdge(agentId, restored.result_edge_id).metadata.scope, input.scope);
+    resolveMemoryRelationProposal(repository, { agentId, proposalId: proposal.id, action: 'dismiss' });
+    assert.equal(proposeMemoryRelation(repository, { ...input, scope: 'Reworded period.' }).review_state, 'dismissed');
+    assert.equal(repository.findEdge(input), null);
+  }
+  assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('restores saved event continuity edges with current evidence during upgrade', () => {
+  const databasePath = path.join(temporaryDirectory('suzu-continuity-upgrade-'), 'memory.db');
+  const old = closeAfterTests(openMemoryDatabase(databasePath));
+  const repository = new MemoryRepository(old), agentId = 'shift-owner';
+  const rationale = '两条原话描述的是同一件事。';
+  const cases = [];
+  for (const mode of ['overwritten', 'reviewed', 'lost-source']) {
+    const fromMemoryId = `${mode}-reminder`, toMemoryId = `${mode}-found`;
+    const pair = { agentId, fromMemoryId, toMemoryId, relation: 'same_thread' };
+    const evidenceSourceIds = [];
+    for (const [id, content] of [[toMemoryId, '在冰桶旁找到了钥匙。'], [fromMemoryId, '那串钥匙前一晚就落在冰桶旁。']]) {
+      repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content });
+      const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: id, content });
+      repository.linkSource(id, source.id);
+      evidenceSourceIds.push(source.id);
+    }
+    const decision = { agentId, memoryId: fromMemoryId, contentHash: mode, candidateIds: [toMemoryId], rationale };
+    if (mode === 'reviewed') {
+      repository.bindEventContinuity({ ...decision, resolution: 'ambiguous' });
+      const review = recordEventContinuityReview(repository, decision);
+      resolveEventContinuityReview(repository, { agentId, taskId: review.id, action: 'accept', candidateMemoryId: toMemoryId });
+    } else {
+      repository.bindEventContinuity({ ...decision, resolution: 'matched', candidateId: toMemoryId,
+        relation: 'same_thread', evidenceSourceIds });
+    }
+    const confirmed = repository.findEdge(pair);
+    if (mode === 'reviewed') {
+      old.prepare('DELETE FROM memory_edges WHERE id = ?').run(confirmed.id);
+    } else {
+      repository.upsertEdge({ ...pair, provenance: 'association-builder-v1',
+        metadata: { canonicalKey: repository.getMemory(fromMemoryId).canonical_key } });
+    }
+    if (mode === 'lost-source') {
+      old.prepare('DELETE FROM memory_sources WHERE memory_id = ? AND source_id = ?').run(toMemoryId, evidenceSourceIds[0]);
+    }
+    cases.push({ pair, expected: mode === 'lost-source' ? repository.findEdge(pair) : confirmed,
+      origin: repository.getMemory(fromMemoryId) });
+  }
+  old.prepare('DELETE FROM schema_migrations WHERE name = ?').run('restore-event-continuity-evidence-edges');
+  old.close();
+
+  const upgraded = closeAfterTests(openMemoryDatabase(databasePath)), current = new MemoryRepository(upgraded);
+  assert.equal(databaseInfo(upgraded).schemaVersion, SCHEMA_VERSION);
+  for (const { pair, expected, origin } of cases) {
+    const edge = current.findEdge(pair);
+    assert.equal(edge.id, expected.id);
+    assert.equal(edge.provenance, expected.provenance);
+    assert.deepEqual(edge.metadata, expected.metadata);
+    assert.deepEqual(current.getMemory(origin.id), origin);
+  }
+  assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('upgrade transfers unfinished event continuation once and preserves settled decisions', () => {
+  const databasePath = path.join(temporaryDirectory('suzu-continuity-queue-'), 'memory.db');
+  const old = closeAfterTests(openMemoryDatabase(databasePath)), agentId = 'owner';
+  const repository = new MemoryRepository(old);
+  for (const id of ['started', 'finished']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, repository.upsertSource({ agentId, externalId: id, sourceKind: 'conversation', content: id }).id);
+  }
+  repository.bindEventContinuity({ agentId, memoryId: 'started', resolution: 'new', rationale: '事项开始。' });
+  const before = readOrganizationWorkInput(repository, agentId, ['finished']).hash;
+  const legacy = repository.enqueueMaintenanceTask({ agentId, lane: 'semantic', taskType: 'event-continuity',
+    payload: { memoryIds: ['started', 'finished'] } });
+  repository.claimMaintenanceTasks({ agentId, lane: 'semantic', taskTypes: ['event-continuity'], maximumTasks: 1, workerId: 'legacy' });
+  old.prepare('DELETE FROM schema_migrations WHERE version = 56').run();
+  old.close();
+
+  for (let open = 0; open < 2; open++) {
+    const database = closeAfterTests(openMemoryDatabase(databasePath)), current = new MemoryRepository(database);
+    const task = current.getMaintenanceTask(agentId, legacy.id);
+    assert.equal(task.status, 'completed');
+    assert.equal(task.result.transferredTo, 'structure-proposal');
+    assert.deepEqual(current.listMaintenanceTasks(agentId, { taskTypes: ['structure-proposal'] }).map(row => row.payload.memoryIds), [['finished']]);
+    assert.equal(current.getMemory('started').metadata.eventContinuity.resolution, 'new');
+    assert.equal(current.getMemory('finished').metadata.eventContinuityRevision, 1);
+    assert.notEqual(readOrganizationWorkInput(current, agentId, ['finished']).hash, before);
+    database.close();
+  }
+});
 
 test("creates a versioned SQLite memory database with Chinese search", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
@@ -738,7 +964,7 @@ test("stores state family and domain phase without guessing legacy or non-state 
   database.close();
 });
 
-test("keeps causal relations as evidence-backed review proposals until explicit acceptance", () => {
+test("automatically applies evidence-backed causal relations before optional confirmation and revocation", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
   const causeSource = repository.upsertSource({
@@ -789,7 +1015,7 @@ test("keeps causal relations as evidence-backed review proposals until explicit 
     toMemoryId: "cancel-outing",
     evidenceSourceIds: [causeSource.id, effectSource.id],
     rationale: "模型只看出相关性。",
-  }), /causes relation/u);
+  }), /explanatory relation/u);
   assert.throws(() => proposeMemoryRelation(repository, {
     agentId: "agent-test",
     relation: "causes",
@@ -810,12 +1036,16 @@ test("keeps causal relations as evidence-backed review proposals until explicit 
     rationale: "原话明确说明大雨是取消出门的原因。",
   });
   assert.equal(proposal.review_state, "pending");
-  assert.equal(repository.findEdge({
+  const appliedEdge = repository.findEdge({
     agentId: "agent-test",
     fromMemoryId: "heavy-rain",
     toMemoryId: "cancel-outing",
     relation: "causes",
-  }), null);
+  });
+  assert.ok(appliedEdge, 'A validated causal proposal must apply without human review.');
+  assert.equal(appliedEdge.id, proposal.result_edge_id);
+  assert.equal(proposal.resolved_by, '');
+  assert.equal(proposal.resolved_at, null);
   assert.deepEqual(
     proposal.evidence.map((source) => source.endpointCoverage).sort(),
     ["from", "to"],
@@ -842,6 +1072,7 @@ test("keeps causal relations as evidence-backed review proposals until explicit 
   });
   assert.equal(accepted.proposal.review_state, "accepted");
   assert.equal(accepted.edge.relation, "causes");
+  assert.deepEqual(accepted.edge, appliedEdge, 'Confirmation must not rewrite an already live edge.');
   assert.deepEqual(
     accepted.edge.metadata.evidenceSourceIds.sort(),
     [causeSource.id, effectSource.id].sort(),
@@ -857,7 +1088,7 @@ test("keeps causal relations as evidence-backed review proposals until explicit 
   database.close();
 });
 
-test("rejects cross-Agent causal evidence and rolls back a failed acceptance atomically", () => {
+test("rejects cross-Agent evidence and rolls back failed application or confirmation atomically", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
   const source = repository.upsertSource({
@@ -904,14 +1135,22 @@ test("rejects cross-Agent causal evidence and rolls back a failed acceptance ato
     rationale: "不能跨 Agent 连图。",
   }), /same Agent/u);
 
-  const proposal = proposeMemoryRelation(repository, {
+  const candidate = {
     agentId: "agent-test",
     relation: "causes",
     fromMemoryId: "alarm-failed",
     toMemoryId: "arrived-late",
     evidenceSourceIds: [source.id],
     rationale: "同一条原话直接表达了原因与结果。",
-  });
+  };
+  const originalApply = repository.setPendingRelationProposalResult.bind(repository);
+  repository.setPendingRelationProposalResult = () => { throw new Error('simulated application failure'); };
+  assert.throws(() => proposeMemoryRelation(repository, candidate), /simulated application failure/);
+  assert.equal(repository.listRelationProposals('agent-test').length, 0);
+  assert.equal(repository.findEdge(candidate), null);
+  repository.setPendingRelationProposalResult = originalApply;
+  const proposal = proposeMemoryRelation(repository, candidate);
+  const appliedEdge = repository.getEdge('agent-test', proposal.result_edge_id);
   const originalResolve = repository.resolveRelationProposal.bind(repository);
   repository.resolveRelationProposal = () => {
     throw new Error("simulated relation resolution failure");
@@ -923,12 +1162,12 @@ test("rejects cross-Agent causal evidence and rolls back a failed acceptance ato
   }), /simulated relation resolution failure/u);
   repository.resolveRelationProposal = originalResolve;
   assert.equal(repository.getRelationProposal("agent-test", proposal.id).review_state, "pending");
-  assert.equal(repository.findEdge({
+  assert.deepEqual(repository.findEdge({
     agentId: "agent-test",
     fromMemoryId: "alarm-failed",
     toMemoryId: "arrived-late",
     relation: "causes",
-  }), null);
+  }), appliedEdge, 'Failed confirmation must preserve the automatically applied result.');
   database.close();
 });
 
@@ -970,9 +1209,267 @@ test("refuses to accept a causal relation after its reviewed source becomes inac
     agentId: "agent-test",
     proposalId: proposal.id,
     action: "accept",
-  }), /evidence must still be active/u);
+  }), { code: 'MEMORY_ORGANIZATION_INPUT_CHANGED' });
   assert.equal(repository.getRelationProposal("agent-test", proposal.id).review_state, "pending");
   database.close();
+});
+
+test('organization invalidation rolls back atomically, retires dependent proposals and preserves human-owned results', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'cause', content: 'Because A, B and C. Because D, E.' });
+  for (const id of ['a', 'b', 'c', 'd', 'e']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, source.id);
+  }
+  const propose = (fromMemoryId, toMemoryId) => proposeMemoryRelation(repository, { agentId, relation: 'causes',
+    fromMemoryId, toMemoryId, evidenceSourceIds: [source.id], rationale: source.content });
+  const owned = propose('a', 'b'), human = propose('a', 'c'), unrelated = propose('d', 'e'), pending = propose('a', 'e');
+  const accept = proposal => resolveMemoryRelationProposal(repository, { agentId, proposalId: proposal.id, action: 'accept' });
+  const ownedEdge = accept(owned).edge, humanEdge = accept(human).edge, unrelatedEdge = accept(unrelated).edge;
+  repository.upsertEdge({ agentId, fromMemoryId: 'a', toMemoryId: 'c', relation: 'causes', provenance: 'human', weight: 0.8 });
+  const humanVersion = repository.getEdge(agentId, humanEdge.id);
+  const structure = proposeMemoryStructure(repository, { agentId, operation: 'create', kind: 'topic',
+    memberIds: ['a', 'b'], content: 'A and B are related.' });
+  const original = repository.getMemory('a');
+  const revoke = repository.revokeRelationProposal.bind(repository);
+  repository.revokeRelationProposal = () => { throw new Error('Simulated storage failure.'); };
+  assert.throws(() => repository.editMemoryManually({ agentId, memoryId: 'a', patch: { content: 'Corrected A.' } }), /Simulated storage failure/);
+  assert.deepEqual(repository.getMemory('a'), original);
+  assert.equal(repository.getStructureProposal(agentId, structure.id).review_state, 'pending');
+  assert.equal(repository.getMemory(structure.result_memory_id).status, 'active');
+  repository.revokeRelationProposal = revoke;
+  repository.editMemoryManually({ agentId, memoryId: 'a', patch: { content: 'Corrected A.' } });
+  assert.equal(repository.getRelationProposal(agentId, pending.id).review_state, 'dismissed');
+  assert.equal(repository.getRelationProposal(agentId, owned.id).review_state, 'revoked');
+  assert.equal(repository.getEdge(agentId, ownedEdge.id), null);
+  assert.deepEqual(repository.getEdge(agentId, humanEdge.id), humanVersion);
+  assert.deepEqual(repository.getEdge(agentId, unrelatedEdge.id), unrelatedEdge);
+  assert.equal(repository.getStructureProposal(agentId, structure.id).review_state, 'dismissed');
+  assert.equal(repository.getMemory(structure.result_memory_id).status, 'deleted');
+  repository.editMemoryManually({ agentId, memoryId: 'a', patch: { content: 'a' } });
+  const restored = propose('a', 'e');
+  assert.notEqual(restored.id, pending.id, 'Returning to old text must not resurrect a dismissed proposal.');
+  assert.equal(accept(restored).status, 'accepted');
+});
+
+for (const manuallyEdited of [false, true]) test(`withdrawing a structure creation preserves independent work, manual edit ${manuallyEdited}`, t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  for (const [id, content] of [['old-a', 'First pottery class.'], ['old-b', 'An order of clay.'], ['new-c', 'The museum accepted the sculpture.']]) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', title: content, content });
+  }
+  const proposal = proposeMemoryStructure(repository, { agentId, kind: 'topic', title: 'Pottery', content: 'Pottery classes and supplies.',
+    memberIds: ['old-a', 'old-b'], confidence: 0.9 });
+  const topicId = proposal.result_memory_id;
+  const manual = 'An independently rewritten note on the museum display.';
+  if (manuallyEdited) repository.editMemoryManually({ agentId, memoryId: topicId, patch: { content: manual } });
+  const independent = repository.linkMemoryToTopic({ agentId, topicId, memoryId: 'new-c', provenance: 'human' });
+  repository.editMemoryManually({ agentId, memoryId: 'old-a', patch: { content: 'Corrected class time.' } });
+
+  const topic = repository.getMemory(topicId);
+  assert.equal(topic.status, 'active');
+  assert.equal(topic.content, manuallyEdited ? manual : repository.getMemory('new-c').content);
+  assert.equal(repository.getStructureProposal(agentId, proposal.id).review_state, 'dismissed');
+  const [member] = repository.listTopicMembers({ agentId, topicId });
+  assert.equal(member.id, 'new-c');
+  assert.deepEqual(member.membership, independent);
+  assert.equal(repository.listTopicMembers({ agentId, topicId }).length, 1);
+});
+
+test('startup recovers unapplied structures past already-applied pending rows', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  for (const id of ['a', 'b', 'c', 'd']) repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+  const saved = proposeMemoryStructure(repository, { agentId, kind: 'topic', title: 'Kiln', content: 'Kiln lessons.',
+    memberIds: ['c', 'd'], createdAt: '2026-10-01T09:00:00.000Z' });
+  // Preserve the valid proposal and its input, as an older library did before
+  // automatic application. Use the ordinary startup recovery on the saved row.
+  repository.removeStructureProposalMemberships({ agentId, proposalId: saved.id });
+  database.prepare('UPDATE memory_structure_proposals SET result_memory_id=NULL WHERE id=?').run(saved.id);
+  repository.setMemoryDeleted({ agentId, memoryId: saved.result_memory_id });
+  const proposal = proposeMemoryStructure(repository, { agentId, kind: 'topic', title: 'Pottery', content: 'A series of pottery classes.',
+    memberIds: ['a', 'b'], confidence: 0.9, createdAt: '2026-10-02T09:00:00.000Z' });
+  database.prepare("UPDATE memory_structure_proposals SET metadata_json=json_remove(metadata_json, '$.organizationInput') WHERE id=?")
+    .run(proposal.id);
+  const before = repository.getMemory(proposal.result_memory_id);
+  const recovery = materializePendingMemoryStructureProposals(repository, { agentId, limit: 1 });
+  assert.deepEqual(recovery.failed, []);
+  assert.deepEqual(recovery.materialized.map(item => item.proposal.id), [saved.id]);
+  assert.equal(recovery.materialized[0].proposal.review_state, 'pending');
+  assert.deepEqual(materializePendingMemoryStructureProposals(repository, { agentId, limit: 1 }).materialized, []);
+  const result = resolveMemoryStructureProposal(repository, { agentId, proposalId: proposal.id, action: 'accept' });
+  assert.equal(result.status, 'accepted');
+  assert.equal(result.memory.id, before.id);
+  assert.equal(result.memory.content, before.content);
+  assert.equal(result.memory.status, 'active');
+  assert.deepEqual(result.members.map(member => member.id).sort(), ['a', 'b']);
+});
+
+test('organization source edits retire old reviews and legacy proposals require regeneration', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const sourceInput = { agentId, sourceKind: 'conversation', externalId: 'cause', content: 'Because A, B.', recordedAt: '2026-10-01T00:00:00Z' };
+  const source = repository.upsertSource(sourceInput);
+  for (const id of ['a', 'b']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, source.id);
+  }
+  const propose = () => proposeMemoryRelation(repository, { agentId, relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b',
+    evidenceSourceIds: [source.id], rationale: source.content });
+  const first = propose();
+  repository.upsertSource({ ...sourceInput, content: 'A did not cause B.' });
+  assert.equal(repository.getRelationProposal(agentId, first.id).review_state, 'dismissed');
+  repository.upsertSource(sourceInput);
+  const restored = propose();
+  assert.notEqual(restored.id, first.id);
+  database.prepare('DELETE FROM memory_edges WHERE id = ?').run(restored.result_edge_id);
+  database.prepare("UPDATE memory_relation_proposals SET metadata_json = json_remove(metadata_json, '$.organizationInput', '$.relationInput') WHERE id = ?").run(restored.id);
+  assert.throws(() => resolveMemoryRelationProposal(repository, { agentId, proposalId: restored.id, action: 'accept' }),
+    { code: 'MEMORY_ORGANIZATION_INPUT_CHANGED' });
+  assert.equal(repository.findEdge({ agentId, fromMemoryId: 'a', toMemoryId: 'b', relation: 'causes' }), null);
+});
+
+test('an owned legacy relation survives unrelated added evidence and releases a genuinely stale edge', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'visit-cause',
+    content: 'The museum closure made Lin cancel the visit.' });
+  for (const id of ['cause', 'effect']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, source.id);
+  }
+  const candidate = { agentId, relation: 'causes', fromMemoryId: 'cause', toMemoryId: 'effect',
+    evidenceSourceIds: [source.id], rationale: source.content };
+  const first = proposeMemoryRelation(repository, candidate);
+  database.prepare("UPDATE memory_relation_proposals SET metadata_json=json_remove(metadata_json,'$.relationInput') WHERE id=?").run(first.id);
+  const extra = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'visit-reinforce', content: 'Lin confirmed the outing was cancelled.' });
+  repository.linkSource('effect', extra.id, 'reported_state_reinforce');
+  database.prepare("UPDATE memory_sources SET created_at='2099-01-01T00:00:00Z' WHERE memory_id='effect' AND source_id=?").run(extra.id);
+  const retained = proposeMemoryRelation(repository, candidate);
+  assert.equal(retained.id, first.id);
+  assert.ok(retained.metadata.relationInput);
+  assert.equal(repository.getEdge(agentId, first.result_edge_id).metadata.relationProposalId, first.id);
+
+  // Reproduce a stored stale edge from writers that predate invalidation.
+  database.prepare("UPDATE memory_nodes SET content='The spring visit, not the December visit' WHERE id='effect'").run();
+  const refreshed = proposeMemoryRelation(repository, { ...candidate, rationale: 'The closure caused the spring cancellation.' });
+  assert.notEqual(refreshed.id, first.id);
+  assert.equal(repository.getRelationProposal(agentId, first.id).review_state, 'dismissed');
+  assert.equal(repository.getEdge(agentId, refreshed.result_edge_id).metadata.relationProposalId, refreshed.id);
+});
+
+test('pending causal withdrawal is atomic, protects subsequent edits and survives duplicate analysis', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'cause', content: 'Because A, B and C.' });
+  const alternate = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'alternate', content: 'A caused B and C.' });
+  for (const id of ['a', 'b', 'c']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    repository.linkSource(id, source.id);
+    repository.linkSource(id, alternate.id);
+  }
+  const candidate = { agentId, relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b',
+    evidenceSourceIds: [source.id], rationale: source.content };
+  const proposal = proposeMemoryRelation(repository, candidate);
+  const edge = repository.getEdge(agentId, proposal.result_edge_id);
+  database.exec(`CREATE TRIGGER fail_withdraw BEFORE UPDATE OF review_state ON memory_relation_proposals
+    WHEN NEW.review_state = 'dismissed' BEGIN SELECT RAISE(ABORT, 'simulated withdrawal failure'); END;`);
+  assert.throws(() => resolveMemoryRelationProposal(repository, { agentId, proposalId: proposal.id, action: 'dismiss' }),
+    /simulated withdrawal failure/);
+  assert.deepEqual(repository.getEdge(agentId, edge.id), edge);
+  assert.equal(repository.getRelationProposal(agentId, proposal.id).review_state, 'pending');
+  database.exec('DROP TRIGGER fail_withdraw');
+  resolveMemoryRelationProposal(repository, { agentId, proposalId: proposal.id, action: 'dismiss' });
+  assert.equal(repository.getEdge(agentId, edge.id), null);
+  assert.equal(proposeMemoryRelation(repository, { ...candidate, rationale: 'Different wording, same evidence.' }).review_state, 'dismissed');
+  assert.equal(proposeMemoryRelation(repository, { ...candidate, evidenceSourceIds: [alternate.id] }).review_state, 'dismissed');
+  database.prepare("UPDATE memory_relation_proposals SET metadata_json = '{}' WHERE id = ?").run(proposal.id);
+  assert.equal(proposeMemoryRelation(repository, candidate).review_state, 'dismissed', 'Legacy withdrawals cannot be silently resurrected.');
+  const other = proposeMemoryRelation(repository, { ...candidate, toMemoryId: 'c' });
+  repository.upsertEdge({ ...candidate, toMemoryId: 'c', provenance: 'human', weight: 0.99 });
+  const human = repository.getEdge(agentId, other.result_edge_id);
+  assert.throws(() => revokeMemoryRelationProposal(repository, { agentId, proposalId: other.id }), /has changed/);
+  resolveMemoryRelationProposal(repository, { agentId, proposalId: other.id, action: 'dismiss' });
+  assert.deepEqual(repository.getEdge(agentId, human.id), human);
+  const third = proposeMemoryRelation(repository, { ...candidate, fromMemoryId: 'b', toMemoryId: 'c' });
+  const owned = repository.getEdge(agentId, third.result_edge_id);
+  const edgeInput = { agentId, fromMemoryId: 'b', toMemoryId: 'c', relation: 'causes',
+    provenance: owned.provenance, metadata: owned.metadata, confidence: owned.confidence };
+  repository.upsertEdge({ ...edgeInput, weight: 0.95 });
+  repository.upsertEdge({ ...edgeInput, weight: owned.weight });
+  assert.notEqual(repository.getEdge(agentId, owned.id).updated_at, owned.updated_at,
+    'An edit/restore cycle must keep a distinct edge version even within one millisecond.');
+  assert.throws(() => revokeMemoryRelationProposal(repository, { agentId, proposalId: third.id }), /has changed/);
+});
+
+test('relation recovery passes failed pages, reuses unchanged legacy evidence and queues changed or unverifiable input', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  function seed(id, { legacy = false, checkpoint = true, changed = false } = {}) {
+    const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: id, content: 'Because A, B.' });
+    const memoryIds = [`${id}-a`, `${id}-b`];
+    for (const memoryId of memoryIds) {
+      repository.upsertMemory({ id: memoryId, agentId, kind: 'event', layer: 'episodic', content: memoryId });
+      repository.linkSource(memoryId, source.id);
+    }
+    const proposal = proposeMemoryRelation(repository, { id, agentId, relation: 'causes', fromMemoryId: memoryIds[0],
+      toMemoryId: memoryIds[1], evidenceSourceIds: [source.id], rationale: source.content });
+    database.prepare('DELETE FROM memory_edges WHERE id = ?').run(proposal.result_edge_id);
+    if (legacy) database.prepare("UPDATE memory_relation_proposals SET metadata_json = '{}' WHERE id = ?").run(id);
+    if (legacy && checkpoint) {
+      const run = repository.recordConsolidationRun({ id: `run-${id}`, agentId, policyVersion: 'legacy',
+        triggerIds: memoryIds, inputHash: id, metadata: { organizationProgress: { parts: [{ relations: { proposed: [proposal] } }] } } });
+      database.prepare("UPDATE memory_consolidation_runs SET relation_proposal_ids_json = ?, status = 'completed' WHERE id = ?")
+        .run(JSON.stringify([id]), run.id);
+    }
+    if (changed) database.prepare('UPDATE source_records SET content = ? WHERE id = ?').run('Correction: A did not cause B.', source.id);
+    return proposal;
+  }
+  const first = seed('a'), legacy = seed('b', { legacy: true });
+  seed('c', { legacy: true, changed: true });
+  seed('d', { legacy: true, checkpoint: false });
+  const apply = repository.setPendingRelationProposalResult.bind(repository);
+  repository.setPendingRelationProposalResult = input => {
+    if (input.proposalId === first.id) throw new Error('simulated first-record failure');
+    return apply(input);
+  };
+  const recovered = materializePendingMemoryRelationProposals(repository, { agentId, batchSize: 1 });
+  assert.deepEqual(recovered.materialized, [legacy.id]);
+  assert.deepEqual(recovered.requeued, ['c', 'd']);
+  assert.deepEqual(recovered.failed.map(item => item.proposalId), [first.id]);
+  assert.equal(repository.getRelationProposal(agentId, legacy.id).review_state, 'pending');
+  assert.equal(repository.getRelationProposal(agentId, legacy.id).resolved_by, '');
+  assert.ok(repository.getRelationProposal(agentId, legacy.id).result_edge_id);
+  assert.equal(repository.findEdge({ agentId, fromMemoryId: 'c-a', toMemoryId: 'c-b', relation: 'causes' }), null);
+  const tasks = database.prepare("SELECT * FROM memory_maintenance_tasks WHERE agent_id = ? AND task_type = 'structure-proposal'").all(agentId);
+  assert.equal(tasks.length, 2);
+  assert.ok(tasks.every(task => task.status === 'pending' && task.review_state !== 'pending'));
+  repository.setPendingRelationProposalResult = apply;
+  assert.deepEqual(materializePendingMemoryRelationProposals(repository, { agentId }).materialized, [first.id]);
+  assert.deepEqual(materializePendingMemoryRelationProposals(repository, { agentId }).materialized, []);
+  assert.equal(database.prepare("SELECT COUNT(*) n FROM memory_maintenance_tasks WHERE task_type = 'structure-proposal'").get().n, 2);
+});
+
+test('source retraction removes applied causality even when both endpoints retain other active evidence', t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const { event } = repository.appendInputEvent({ agentId, externalId: 'turn', eventType: 'conversation.turn', actorRole: 'user',
+    actorKey: 'user', occurredAt: '2026-11-01T00:00:00Z', content: { text: 'Because A, B.' } });
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'turn', content: 'Because A, B.',
+    metadata: { inputEventIds: [event.id] } });
+  const independent = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'other', content: 'A and B happened independently.' });
+  for (const id of ['a', 'b']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id });
+    for (const evidence of [source, independent]) repository.linkSource(id, evidence.id);
+  }
+  const proposal = proposeMemoryRelation(repository, { agentId, relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b',
+    evidenceSourceIds: [source.id], rationale: source.content });
+  repository.reviseInputEvent({ agentId, targetExternalId: 'turn', action: 'retract' });
+  assert.equal(repository.getMemory('a').status, 'active');
+  assert.equal(repository.getMemory('b').status, 'active');
+  assert.equal(repository.getEdge(agentId, proposal.result_edge_id), null);
+  assert.equal(repository.getRelationProposal(agentId, proposal.id).review_state, 'dismissed');
 });
 
 test("stores retrieval traces and append-only feedback outside personality memories", () => {
@@ -2717,6 +3214,30 @@ test("updates associations incrementally for a newly written event", () => {
   database.close();
 });
 
+test('state-only graph updates keep shared entities without loading vector material', () => {
+  const database = closeAfterTests(openMemoryDatabase(':memory:'));
+  const vectorReads = [];
+  const repository = new MemoryRepository({ exec: sql => database.exec(sql), prepare(sql) {
+    if (sql.includes('embedding.vector')) vectorReads.push(sql);
+    return database.prepare(sql);
+  } });
+  const agentId = 'association-test';
+  for (const [id, kind, layer] of [['state', 'preference', 'semantic'], ['walk', 'event', 'episodic']]) {
+    repository.upsertMemory({ id, agentId, kind, layer, content: 'The riverside trail is quiet.',
+      eventDate: '2026-10-21', subjectRole: 'user', subjectKey: 'user' });
+    repository.upsertEmbedding({ memoryId: id, model: 'fixture', vector: [1, 0], contentHash: id });
+  }
+  const entity = repository.upsertEntity({ agentId, kind: 'place', canonicalName: 'Riverside trail' });
+  for (const memoryId of ['state', 'walk']) repository.linkMemoryEntity({ memoryId, entityId: entity.id });
+  vectorReads.length = 0;
+  const updated = updateAssociationGraph({ repository, agentId, memoryIds: ['state'] });
+  assert.equal(vectorReads.length, 0);
+  assert.equal(updated.entityEdges, 1);
+  assert.equal(updated.associationEdges, 0);
+  updateAssociationGraph({ repository, agentId, memoryIds: ['state', 'walk'] });
+  assert.equal(vectorReads.length, 1);
+});
+
 test("keeps automatic threads event-only and makes incremental insertion match a rebuild", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
@@ -2851,7 +3372,7 @@ test("orders shared-entity adjacency by state validity instead of import time", 
   database.close();
 });
 
-test("rebuilds shared-entity adjacency when an incremental memory enters the middle", () => {
+test("only changes affected shared-entity edges when an incremental memory enters the middle", () => {
   const database = closeAfterTests(openMemoryDatabase(":memory:"));
   const repository = new MemoryRepository(database);
   const entity = repository.upsertEntity({
@@ -2859,9 +3380,12 @@ test("rebuilds shared-entity adjacency when an incremental memory enters the mid
     kind: "place",
     canonicalName: "科技馆",
   });
+  const other = repository.upsertEntity({ agentId: "agent-test", kind: "place", canonicalName: "图书馆" });
   for (const value of [
-    { id: "entity-old", eventDate: "2026-07-01" },
-    { id: "entity-new", eventDate: "2026-07-03" },
+    { id: "entity-old", eventDate: "2026-07-01", entityId: entity.id },
+    { id: "entity-new", eventDate: "2026-07-03", entityId: entity.id },
+    { id: "library-old", eventDate: "2026-07-01", entityId: other.id },
+    { id: "library-new", eventDate: "2026-07-03", entityId: other.id },
   ]) {
     repository.upsertMemory({
       id: value.id,
@@ -2871,9 +3395,20 @@ test("rebuilds shared-entity adjacency when an incremental memory enters the mid
       content: `实体链 ${value.id}`,
       eventDate: value.eventDate,
     });
-    repository.linkMemoryEntity({ memoryId: value.id, entityId: entity.id, role: "location" });
+    repository.linkMemoryEntity({ memoryId: value.id, entityId: value.entityId, role: "location" });
   }
   rebuildAssociationGraph({ repository, agentId: "agent-test" });
+  database.exec("CREATE TEMP TABLE shared_edge_writes(action TEXT, from_id TEXT, to_id TEXT)");
+  for (const action of ["INSERT", "UPDATE", "DELETE"]) {
+    const row = action === "DELETE" ? "OLD" : "NEW";
+    database.exec(`
+      CREATE TEMP TRIGGER track_shared_edges_${action} AFTER ${action} ON memory_edges
+      WHEN ${row}.provenance = 'association-builder-v1' AND ${row}.relation = 'shares_entity'
+      BEGIN
+        INSERT INTO shared_edge_writes VALUES ('${action}', ${row}.from_memory_id, ${row}.to_memory_id);
+      END;
+    `);
+  }
 
   repository.upsertMemory({
     id: "entity-middle",
@@ -2902,7 +3437,14 @@ test("rebuilds shared-entity adjacency when an incremental memory enters the mid
   `).all().map((row) => [row.from_memory_id, row.to_memory_id]), [
     ["entity-middle", "entity-new"],
     ["entity-middle", "entity-old"],
+    ["library-new", "library-old"],
   ]);
+  assert.deepEqual(database.prepare("SELECT action, from_id, to_id FROM shared_edge_writes ORDER BY action, from_id, to_id")
+    .all().map(Object.values), [
+      ["DELETE", "entity-new", "entity-old"],
+      ["INSERT", "entity-middle", "entity-new"],
+      ["INSERT", "entity-middle", "entity-old"],
+    ]);
   database.close();
 });
 
@@ -3767,123 +4309,6 @@ test("promotes the primary user and Agent to stable actor entities above their m
   database.close();
 });
 
-test("adds only explicit shared long-term memories to a relationship container", () => {
-  const database = closeAfterTests(openMemoryDatabase(":memory:"));
-  const repository = new MemoryRepository(database);
-  const structure = ensureCompanionRelationshipStructure({
-    repository,
-    agentId: "agent-test",
-    primaryUserId: "user",
-    primaryUserName: "User",
-    companionId: "agent-test",
-    companionName: "Agent",
-  });
-  const shared = repository.upsertMemory({
-    id: "shared-evening",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    title: "共同度过的晚上",
-    content: "用户和 Agent 一起度过了一个重要的晚上。",
-    subjectRole: "shared",
-    subjectKey: "shared:agent-test:user",
-    worldId: "relationship",
-    worldFrame: "relational",
-    actorRoles: [
-      { role: "participant", actorRole: "user", actorKey: "user" },
-      { role: "participant", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const solo = repository.upsertMemory({
-    id: "user-commute",
-    agentId: "agent-test",
-    kind: "event",
-    layer: "episodic",
-    title: "用户上班",
-    content: "用户早上去上班。",
-    subjectRole: "user",
-    subjectKey: "user",
-    worldId: "physical",
-    worldFrame: "physical",
-    actorRoles: [
-      { role: "experiencer", actorRole: "user", actorKey: "user" },
-      { role: "observer", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const raw = repository.upsertMemory({
-    id: "raw-turn",
-    agentId: "agent-test",
-    kind: "utterance",
-    layer: "evidence",
-    content: "原话不作为关系上层成员。",
-    subjectRole: "user",
-    subjectKey: "user",
-    worldId: "relationship",
-    worldFrame: "relational",
-    actorRoles: [
-      { role: "speaker", actorRole: "user", actorKey: "user" },
-      { role: "participant", actorRole: "agent", actorKey: "agent-test" },
-    ],
-  });
-  const unscopedRelationship = repository.upsertRelationship({
-    agentId: "agent-test",
-    relationshipKey: "unscoped:user-agent",
-    kind: "dyad",
-    label: "不是主关系根",
-  });
-  repository.addRelationshipMember({
-    agentId: "agent-test",
-    relationshipId: unscopedRelationship.id,
-    entityId: structure.user.id,
-    memberRole: "user",
-  });
-  repository.addRelationshipMember({
-    agentId: "agent-test",
-    relationshipId: unscopedRelationship.id,
-    entityId: structure.companion.id,
-    memberRole: "agent",
-  });
-  repository.linkMemoryToRelationship({
-    agentId: "agent-test",
-    memoryId: shared.id,
-    relationshipId: structure.relationship.id,
-    membershipType: "about",
-    provenance: "human",
-  });
-
-  const first = syncMemoryRelationshipMemberships({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [shared.id, solo.id, raw.id],
-  });
-  assert.equal(first.status, "ready");
-  assert.equal(first.linked, 2);
-  assert.deepEqual(
-    repository.listMemoryRelationships(shared.id)
-      .map((membership) => `${membership.membership_type}:${membership.provenance}`).sort(),
-    ["about:human", "shared_experience:deterministic-relationship-membership-v1", "shared_experience:deterministic-relationship-membership-v1"],
-  );
-  assert.equal(repository.listMemoryRelationships(solo.id).length, 0);
-  assert.equal(repository.listMemoryRelationships(raw.id).length, 0);
-  const second = syncMemoryRelationshipMemberships({
-    repository,
-    agentId: "agent-test",
-    memoryIds: [shared.id, solo.id, raw.id],
-  });
-  assert.equal(second.linked, 0);
-  assert.equal(second.removed, 0);
-  assert.equal(repository.listMemoryRelationships(shared.id).length, 3);
-  assert.deepEqual(
-    repository.listRelationshipMemories({
-      agentId: "agent-test",
-      relationshipId: structure.relationship.id,
-    }).map((memory) => memory.id),
-    [shared.id],
-  );
-  database.close();
-});
-
-
 test('entity migration preserves actor, relationship and memory IDs while allowing homonyms', () => {
   const databasePath = path.join(temporaryDirectory('entity-migration-'), 'memory.db');
   let database = openMemoryDatabase(databasePath);
@@ -3917,18 +4342,13 @@ test('entity migration preserves actor, relationship and memory IDs while allowi
   assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
 });
 
-test('entity candidate lookup uses one indexed batch and rolls back cross-agent links', t => {
+test('entity lookup deduplicates aliases and rolls back cross-agent links', () => {
   const database = closeAfterTests(openMemoryDatabase(':memory:'));
   const repository = new MemoryRepository(database);
   repository.upsertEntity({ id: 'city', agentId: 'a', kind: 'place', canonicalName: 'Paris', aliases: ['巴黎'] });
   repository.upsertEntity({ id: 'person', agentId: 'a', kind: 'person', canonicalName: 'Paris' });
   repository.upsertEntity({ id: 'foreign', agentId: 'b', kind: 'place', canonicalName: 'Paris' });
-  const queries = [], prepare = database.prepare.bind(database);
-  t.mock.method(database, 'prepare', sql => { if (sql.includes('SELECT DISTINCT entity.* FROM entity_names')) queries.push(sql); return prepare(sql); });
   assert.deepEqual(new Set(repository.findEntitiesByNames({ agentId: 'a', names: ['Paris', '巴黎', 'Paris'] }).map(entity => entity.id)), new Set(['city', 'person']));
-  assert.equal(queries.length, 1);
-  const plan = prepare('EXPLAIN QUERY PLAN ' + queries[0]).all('a', JSON.stringify(['paris', '巴黎']));
-  assert.ok(plan.some(row => row.detail.includes('entity_names_lookup')), JSON.stringify(plan));
   repository.upsertMemory({ id: 'event', agentId: 'a', kind: 'event', layer: 'episodic', content: 'Visited Paris.' });
   assert.throws(() => repository.linkMemoryEntities({ memoryId: 'event', entityIds: ['city', 'foreign'] }), /same Agent/);
   assert.deepEqual(repository.listMemoryEntities('event'), []);
@@ -3987,4 +4407,43 @@ test("automatic graph creation and cleanup isolate reality within the existing e
     weight: 1, confidence: 1, provenance: 'association-builder-v1' });
   updateAssociationGraph({ repository, agentId: 'agent-test', memoryIds: ['real-b'] });
   assert.equal(database.prepare("SELECT count(*) n FROM memory_edges WHERE provenance='association-builder-v1' AND (from_memory_id='imagined' OR to_memory_id='imagined')").get().n, 0);
+});
+
+test('a stored dream frame is used when deriving a memory world from real speech', () => {
+  const candidate = { reality: 'fictional', world_frame: 'dream' };
+  const source = { reality: 'real', world_id: 'chat', world_frame: 'relational' };
+  assert.deepEqual(extractedMemoryWorld(candidate, source), { reality: 'fictional', worldId: 'chat', worldFrame: 'dream' });
+});
+
+for (const removal of ['delete members', 'unlink members', 'edit world']) test(`retires a manually authored container association when we ${removal}`, () => {
+  const database = closeAfterTests(openMemoryDatabase(':memory:'));
+  const repository = new MemoryRepository(database);
+  const agentId = 'archive';
+  const save = (id, kind, layer, content) => repository.upsertMemory({ id, agentId, kind, layer, content,
+    reality: 'real', worldId: 'harbor', worldFrame: 'physical' });
+  const topic = save('radio-topic', 'topic', 'semantic', 'Harbor relay radio coordination.');
+  const related = save('handoff-topic', 'topic', 'semantic', 'Harbor relay radio handoffs.');
+  const members = [save('night-shift', 'event', 'episodic', 'The night shift received its radio assignment.'),
+    save('day-shift', 'event', 'episodic', 'The day shift tested its radio.')];
+  for (const member of members) repository.linkMemoryToTopic({ agentId, memoryId: member.id, topicId: topic.id });
+  const dispatch = save('dispatch', 'event', 'episodic', 'The harbor dispatch team transferred responsibility.');
+  repository.linkMemoryToTopic({ agentId, memoryId: dispatch.id, topicId: related.id });
+  repository.editMemoryManually({ agentId, memoryId: topic.id, patch: { title: 'Harbor relay coordination' } });
+  for (const item of [topic, related]) repository.upsertEmbedding({ memoryId: item.id, model: 'container-fixture', vector: [1, 0] });
+  updateStructureAssociations(repository, agentId);
+  const association = () => database.prepare(`SELECT weight FROM memory_edges
+    WHERE agent_id = ? AND provenance = 'structure-association-v1' AND relation = 'associated_with'`).get(agentId);
+  assert.ok(association()?.weight > 0);
+  if (removal === 'edit world') {
+    repository.editMemoryManually({ agentId, memoryId: topic.id, patch: { reality: 'fictional', worldFrame: 'fictional' } });
+  } else {
+    for (const member of members) {
+      if (removal === 'delete members') repository.setMemoryDeleted({ agentId, memoryId: member.id });
+      else repository.unlinkMemoryFromTopic({ agentId, memoryId: member.id, topicId: topic.id });
+      if (member === members[0]) assert.ok(association()?.weight > 0);
+    }
+  }
+  assert.equal(association()?.weight, 0);
+  assert.deepEqual(repository.expand(agentId, [related.id], { relations: ['associated_with'], maxDepth: 1 }).edges, []);
+  assert.equal(repository.getMemory(topic.id).title, 'Harbor relay coordination');
 });

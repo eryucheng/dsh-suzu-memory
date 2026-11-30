@@ -1,4 +1,3 @@
-import { defineTool } from '@deepseek-ai/dsh-tools';
 import { resolveConfig } from './config.mjs';
 import { DshMemoryRuntime } from './runtime.mjs';
 import { sourceScope, sessionMemoryId } from './events.mjs';
@@ -50,8 +49,9 @@ export function apply(ctx, input) {
     if (event.type === 'turn/start' || event.type === 'compaction/start'
       || (event.type === 'user/message' && event.surfaceOp?.op === 'replace')) closeRecall(session.id);
     runtime.observe(session);
-    if (event.type === 'compaction/start' || (event.type === 'user/message'
-      && event.surfaceOp?.op === 'replace' && event.data.source.kind !== 'compact-checkpoint')) runtime.scheduleArchive(session, { flush: true });
+    if (event.type === 'compaction/start') runtime.scheduleArchive(session, { flush: true, flushStructure: true });
+    else if (event.type === 'user/message'
+      && event.surfaceOp?.op === 'replace' && event.data.source.kind !== 'compact-checkpoint') runtime.scheduleArchive(session, { flush: true });
     else if (event.type === 'turn/end' && event.data.reason.kind === 'completed') runtime.scheduleArchive(session);
   });
   ctx.on('session/disposed', session => { closeRecall(session.id); runtime.compactions.delete(session.id); void runtime.release(session).catch(error => runtime.report(error)); });
@@ -104,14 +104,8 @@ export function apply(ctx, input) {
       },
     });
   });
-  const searchTool = defineTool({
-    name: 'suzu_memory_search',
-    description: MEMORY_SEARCH_TOOL.description,
-    parameters: {
-      query: { type: 'string', required: true, description: '需要回想的人、事或时间；已知姓名时使用姓名。' },
-      limit: { type: 'number', description: '返回候选数，1—10。' },
-      anchors: { type: 'array', items: { type: 'string' }, description: '此前返回的记忆编号，如 m1，最多三个。' },
-    },
+  const searchTool = {
+    ...MEMORY_SEARCH_TOOL,
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, exec) {
       const { entry } = runtime.consume(sessionOf(exec));
@@ -119,7 +113,9 @@ export function apply(ctx, input) {
       if (recall?.entry !== entry || recall.activation !== entry.activation || recall.control !== runtime.controlSignal) {
         closeRecall(entry.session.id);
         recall = { entry, activation: entry.activation, control: runtime.controlSignal,
-          session: createMemorySearchSession({ memory: { search: (...args) => entry.memory.search(...args) }, maximumSearches: Infinity,
+          session: createMemorySearchSession({ memory: {
+            get defaults() { return entry.memory.defaults; }, search: (...args) => entry.memory.search(...args),
+          }, maximumSearches: Infinity,
             signal: AbortSignal.any([entry.controller.signal, entry.activation.signal, runtime.controlSignal.signal]),
             maximumContextMemories: 10, maximumContextChars: config.recallMaximumCharacters,
             searchOptions: {
@@ -142,7 +138,7 @@ export function apply(ctx, input) {
       });
       return result.text;
     },
-  });
+  };
   async function refreshAgent(agent) {
     const enabled = runtime.enabledFor(agent.session);
     const settling = runtime.refreshSession(agent.session.id);

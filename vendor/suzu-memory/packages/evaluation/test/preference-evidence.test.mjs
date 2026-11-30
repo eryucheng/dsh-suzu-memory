@@ -233,7 +233,6 @@ test("builds a bounded target-specific snapshot with code-derived groups", () =>
     { id: "missing-source", reason: "missing-direct-source" },
   ]);
   assert.doesNotMatch(JSON.stringify(snapshot), /private[\\/]transcript|private[\\/]memory/u);
-  assert.equal(snapshot.inputPolicy.modelCanWriteMemory, false);
   database.close();
 });
 
@@ -294,7 +293,7 @@ test("evaluates three audited free-time choices without writing memory", async (
   database.close();
 });
 
-test("turns an evaluated selection tendency into a pending state proposal without writing memory", async () => {
+test("applies an evaluated selection tendency while its audit remains pending", async () => {
   const { database, repository } = fixture();
   const evaluation = await evaluatePreferenceEvidenceTarget({
     repository,
@@ -314,7 +313,6 @@ test("turns an evaluated selection tendency into a pending state proposal withou
     }),
   });
   assert.equal(evaluation.preview.status, "selection-tendency");
-  const beforeNodes = Number(database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count);
   const persisted = proposePreferenceStateFromEvaluation(repository, {
     agentId: "agent-test",
     evaluation,
@@ -325,7 +323,7 @@ test("turns an evaluated selection tendency into a pending state proposal withou
   assert.equal(persisted.proposal.proposed_level, "selection_tendency");
   assert.equal(persisted.proposal.transition, "create");
   assert.equal(persisted.proposal.evidence.length, 2);
-  assert.equal(Number(database.prepare("SELECT COUNT(*) AS count FROM memory_nodes").get().count), beforeNodes);
+  assert.equal(repository.getMemory(persisted.proposal.resultMemoryId).status, 'active');
   database.close();
 });
 
@@ -351,7 +349,7 @@ test("keeps constrained overtime as behavior even when the model labels repetiti
   });
   assert.equal(result.labels.length, 1);
   assert.equal(result.preview.status, "behavior-only");
-  assert.equal(result.preview.supportScore, 0);
+  assert.equal(result.preview.independentSupport, 0);
   assert.equal(result.preview.ignoredEvidence[0].ignoredReason, "blocked-by-work-constraint");
   assert.equal(result.evidenceLedger.observations[0].claimed_direction, "support");
   assert.equal(result.evidenceLedger.observations[0].effective_direction, "neutral");
@@ -380,7 +378,7 @@ test("keeps unknown alternatives from becoming voluntary choice evidence", async
   });
   assert.equal(result.labels.length, 1);
   assert.equal(result.preview.status, "behavior-only");
-  assert.equal(result.preview.supportScore, 0);
+  assert.equal(result.preview.independentSupport, 0);
   assert.equal(result.preview.ignoredEvidence[0].ignoredReason, "no-verified-alternative-choice");
   database.close();
 });

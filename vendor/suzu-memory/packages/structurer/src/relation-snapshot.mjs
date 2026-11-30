@@ -31,6 +31,9 @@ export function buildRelationSnapshot({
   maxSourceContentChars = Infinity,
   maxSnapshotChars = 48_000,
   retrospective = null,
+  relationContext = null,
+  useSourceExcerpts = true,
+  includeEventContinuityEvidence = false,
 } = {}) {
   if (!repository) throw new Error("Relation snapshot requires a repository.");
   const normalizedAgentId = clean(agentId);
@@ -65,8 +68,10 @@ export function buildRelationSnapshot({
     }
     for (const source of sources) {
       if (!sourceRecords.has(source.id)) {
-        const excerpt = readCausalExcerpt(source);
-        if (excerpt) sourceExcerpts.set(source.id, excerpt);
+        if (useSourceExcerpts) {
+          const excerpt = readCausalExcerpt(source);
+          if (excerpt) sourceExcerpts.set(source.id, excerpt);
+        }
         sourceRecords.set(source.id, {
           id: source.id,
           sourceKind: source.source_kind,
@@ -76,6 +81,7 @@ export function buildRelationSnapshot({
         });
       }
     }
+    const includesContinuity = includeEventContinuityEvidence && memory.kind === 'event' && sources.length > 0;
     memories.push({
       id: memory.id,
       kind: memory.kind,
@@ -88,9 +94,11 @@ export function buildRelationSnapshot({
       worldId: memory.world_id,
       worldFrame: memory.world_frame,
       temporalState: memory.temporal_state,
-      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'knownAt'], sources),
+      ...modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange', 'knownAt'], sources),
+      ...(includesContinuity
+        ? { ...(memory.metadata?.eventIdentityKey ? { canonicalKey: memory.metadata.eventIdentityKey } : {}),
+          ...(memory.evidence_mode === 'manual' ? { evidenceMode: 'manual' } : {}) } : {}),
       sourceIds: sources.map((source) => source.id),
-      sourcesTruncated: false,
     });
   }
   let retrospectiveContext = null;
@@ -98,12 +106,25 @@ export function buildRelationSnapshot({
     const triggerMemoryIds = uniqueStrings(retrospective.triggerMemoryIds);
     const historicalMemoryIds = uniqueStrings(retrospective.historicalMemoryIds);
     const currentIds = new Set(memories.map((memory) => memory.id));
-    if (!triggerMemoryIds.length || !historicalMemoryIds.length
+    if (!triggerMemoryIds.length || (!historicalMemoryIds.length && !retrospective.includeTriggerPairs)
       || [...triggerMemoryIds, ...historicalMemoryIds].some((id) => !currentIds.has(id))
       || triggerMemoryIds.some((id) => historicalMemoryIds.includes(id))) {
       throw new Error("Retrospective relation context must partition snapshot memories into trigger and historical IDs.");
     }
-    retrospectiveContext = { triggerMemoryIds, historicalMemoryIds };
+    retrospectiveContext = { triggerMemoryIds, historicalMemoryIds,
+      ...(retrospective.includeTriggerPairs ? { includeTriggerPairs: true } : {}) };
+  }
+  let selectedRelations = null;
+  if (relationContext) {
+    const anchorMemoryIds = uniqueStrings(relationContext.anchorMemoryIds);
+    const candidateMemoryIds = uniqueStrings(relationContext.candidateMemoryIds);
+    const available = new Set(memories.map(memory => memory.id));
+    if (!anchorMemoryIds.length || typeof relationContext.includeAnchorPairs !== 'boolean'
+      || [...anchorMemoryIds, ...candidateMemoryIds].some(id => !available.has(id))
+      || anchorMemoryIds.some(id => candidateMemoryIds.includes(id))) {
+      throw new Error('Relation context requires disjoint available anchor and candidate memories.');
+    }
+    selectedRelations = { anchorMemoryIds, candidateMemoryIds, includeAnchorPairs: relationContext.includeAnchorPairs };
   }
   const snapshot = {
     schemaVersion: 1,
@@ -111,13 +132,7 @@ export function buildRelationSnapshot({
     memories,
     sourceRecords: [...sourceRecords.values()],
     retrospectiveContext,
-    inputPolicy: {
-      candidateEndpointsAreBounded: true,
-      sourceIdsMustAlreadySupportAnEndpoint: true,
-      includesFilesystemPaths: false,
-      includesSourceMetadata: false,
-      modelCannotWriteEdges: true,
-    },
+    ...(selectedRelations ? { relationContext: selectedRelations } : {}),
     omitted: {
       requestedMemories: requestedIds.length,
       memoriesExcluded: excluded,

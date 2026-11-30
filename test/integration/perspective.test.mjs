@@ -56,7 +56,7 @@ test('DSH memory tool preserves speaker attribution for model-authored queries',
         if (evidence) assert.match(evidence, new RegExp('\\] ' + name + '：'));
       }
       const sourcePhrase = role === "user" ? "I like hotpot." : "I dislike hotpot.";
-      assert.equal(text.split(sourcePhrase).length - 1, 1, "selected source text must appear once");
+      assert.equal(text.split(sourcePhrase).length - 1, 1, `Expected ${sourcePhrase} once in:\n${text}`);
     });
     await t.test('displayed recall activates memories with the default service policy', async () => {
       const states = memory.withRepository(repository => repository.listMemoryRecallReactivationStates(memory.agentId));

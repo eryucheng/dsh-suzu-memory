@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveExtractedCandidateIdentity, resolveExtractionParticipant } from '@suzu-memory/extraction';
+import { appliedReportedStateMemory, withdrawableReportedStateMemory,
+  appliedPreferenceStateMemory, appliedStatePromotionMemory, relationProposalOwnsEdge, extractedMemoryWorld } from '@suzu-memory/core';
 
 import { inspectDatabaseBackup } from "./database-backup.mjs";
 
@@ -58,9 +60,10 @@ function evidenceSource(source, extra = {}) {
 
 export function consolidationFailureReviewEnvelope(run) {
   if (!run) return null;
+  const splitMemories = run.metadata?.organizationProgress?.organizationInput?.memories;
   const memoryIds = [...new Set([
     ...(Array.isArray(run.triggerIds) ? run.triggerIds : []),
-    ...(Array.isArray(run.candidateIds) ? run.candidateIds : []),
+    ...(splitMemories?.map(memory => memory.id) ?? run.candidateIds ?? []),
   ].map(clean).filter(Boolean))];
   return {
     ...run,
@@ -89,7 +92,7 @@ function proposalSummary(type, proposal) {
     ? clean(proposal.error_message)
     : type === "reported-state"
     ? clean(draft.content || draft.title || proposal.target_label || proposal.canonical_key)
-    : ["structure", "preference-state"].includes(type)
+    : ["structure", "preference-state", "state-promotion"].includes(type)
       ? clean(proposal.content || proposal.title)
       : clean(proposal.rationale || `${proposal.from_memory_id} → ${proposal.to_memory_id}`);
   const title = type === "ingestion"
@@ -98,7 +101,7 @@ function proposalSummary(type, proposal) {
     ? `${clean(proposal.task_type) || "维护任务"}失败`
     : type === "reported-state"
     ? clean(draft.title || proposal.target_label || proposal.canonical_key) || "人物状态候选"
-    : ["structure", "preference-state"].includes(type)
+    : ["structure", "preference-state", "state-promotion"].includes(type)
       ? clean(proposal.title) || `${proposal.kind || "高层"}候选`
       : "因果关系候选";
   return {
@@ -112,6 +115,7 @@ function proposalSummary(type, proposal) {
       ? "human-decision"
       : type === "maintenance-failure"
       ? "human-decision"
+      : type === 'state-promotion' ? 'establish'
       : clean(proposal.action || proposal.operation || proposal.transition || proposal.relation),
     subjectRole: clean(proposal.subject_role || candidate.subjectRole),
     subjectKey: clean(proposal.subject_key || candidate.subjectKey),
@@ -126,7 +130,7 @@ export function resolveIngestionReviewInput(repository, agentId, decision, ident
   const sources = [...new Set(decision?.sourceIds || [])].map(id => sourceById(repository, agentId, id)).filter(Boolean);
   const sourceWorlds = [...new Map(sources.map(source => [JSON.stringify([source.world_id, source.world_frame]),
     { worldId: source.world_id, worldFrame: source.world_frame }])).values()];
-  if (sourceWorlds.length === 1) candidate = { ...candidate, ...sourceWorlds[0] };
+  if (sourceWorlds.length === 1) candidate = { ...candidate, ...extractedMemoryWorld(candidate, sourceWorlds[0]) };
   const provisional = clean(decision?.provisional_memory_id)
     ? repository.getMemory(decision.provisional_memory_id) : null;
   const request = repository.listStateAnalysisRequests(agentId, {
@@ -364,6 +368,9 @@ function reportedStateDetail(repository, agentId, proposal) {
     WHERE agent_id = ? AND layer = 'provisional'
       AND json_extract(metadata_json, '$.reportedStateProposalId') = ? LIMIT 1`).get(agentId, proposal.id)?.id;
   const pending = pendingId ? repository.getMemory(pendingId) : null;
+  const result = appliedReportedStateMemory(repository, proposal);
+  const applied = Boolean(result);
+  const preview = result || pending;
   const observations = (proposal.consideredObservationIds || []).map((observationId) => {
     const observation = repository.getStateEvidenceObservation(agentId, observationId);
     if (!observation) return null;
@@ -389,12 +396,12 @@ function reportedStateDetail(repository, agentId, proposal) {
   }).filter(Boolean);
   return {
     writePreview: {
-      kind: clean(pending?.kind || proposal.draft?.kind),
-      title: clean(pending?.title || proposal.draft?.title),
-      content: clean(pending?.content || proposal.draft?.content),
+      kind: clean(preview?.kind || proposal.draft?.kind),
+      title: clean(preview?.title || proposal.draft?.title),
+      content: clean(preview?.content || proposal.draft?.content),
       stateFamily: clean(proposal.state_family),
-      statePhase: clean(pending?.state_phase || proposal.state_phase),
-      temporalState: clean(pending?.temporal_state || proposal.temporal_state),
+      statePhase: clean(preview?.state_phase || proposal.state_phase),
+      temporalState: clean(preview?.temporal_state || proposal.temporal_state),
       subjectRole: clean(proposal.subject_role),
       subjectKey: clean(proposal.subject_key),
       canonicalKey: clean(proposal.canonical_key),
@@ -403,7 +410,11 @@ function reportedStateDetail(repository, agentId, proposal) {
       action: clean(proposal.action),
     },
     currentState: compactMemory(previous),
-    appliedBeforeReview: Boolean(pending?.metadata?.reportedStateTransition),
+    applied,
+    evidenceSuspended: Boolean(proposal.metadata?.reportedStateTransitionSuspended
+      || pending?.metadata?.reportedStateSuspendedStatus
+      || (!applied && proposal.resultMemoryId && repository.getMemory(proposal.resultMemoryId)?.metadata?.reportedStateSuspendedStatus)),
+    appliedBeforeReview: applied || Boolean(pending?.metadata?.reportedStateTransition),
     observations,
     evidence: uniqueEvidence(observations.flatMap((item) => item.sources)),
     members: [],
@@ -412,6 +423,7 @@ function reportedStateDetail(repository, agentId, proposal) {
 }
 
 function structureDetail(repository, agentId, proposal) {
+  const resultMemory = proposal.result_memory_id ? repository.getMemory(proposal.result_memory_id) : null;
   const members = (proposal.memberIds || []).map((memoryId) => {
     const detail = memoryDetail(repository, agentId, memoryId);
     return detail ? {
@@ -423,6 +435,8 @@ function structureDetail(repository, agentId, proposal) {
     } : null;
   }).filter(Boolean);
   return {
+    applied: ['pending', 'accepted'].includes(proposal.review_state) && resultMemory?.status === 'active',
+    evidenceSuspended: Boolean(proposal.metadata?.evidenceSuspended),
     writePreview: {
       kind: clean(proposal.kind),
       title: clean(proposal.title),
@@ -451,6 +465,7 @@ function preferenceDetail(repository, agentId, proposal) {
         .map(source => evidenceSource(source, { kind: "source", memoryId: item.memoryId })) };
   });
   return {
+    applied: Boolean(appliedPreferenceStateMemory(repository, proposal)),
     writePreview: { kind: proposal.proposed_kind, title: proposal.title, content: proposal.content,
       stateFamily: "preference", representationLayer: proposal.representation_layer,
       proposedLevel: proposal.proposed_level, subjectRole: proposal.subject_role, subjectKey: proposal.subject_key,
@@ -460,10 +475,28 @@ function preferenceDetail(repository, agentId, proposal) {
   };
 }
 
+function statePromotionDetail(repository, agentId, proposal) {
+  const application = proposal.metadata?.preferencePromotionApplication;
+  const source = memoryDetail(repository, agentId, proposal.sourceMemoryId);
+  const result = memoryDetail(repository, agentId, proposal.resultMemoryId);
+  return {
+    applied: Boolean(appliedStatePromotionMemory(repository, proposal)),
+    writePreview: { kind: proposal.proposed_kind, title: proposal.title, content: proposal.content,
+      representationLayer: 'established', stateFamily: proposal.state_family, action: 'establish' },
+    currentState: compactMemory(result || source),
+    metrics: application?.metrics || proposal.metadata?.preferenceEstablishedPromotion?.metrics,
+    evidence: uniqueEvidence((result?.sources || source?.sources || []).map(item => evidenceSource(item, { kind: 'source' }))),
+    observations: [], members: [], endpoints: null,
+  };
+}
+
 function relationDetail(repository, agentId, proposal) {
   const from = memoryDetail(repository, agentId, proposal.from_memory_id);
   const to = memoryDetail(repository, agentId, proposal.to_memory_id);
   return {
+    applied: ['pending', 'accepted'].includes(proposal.review_state)
+      && proposal.evidence.every(source => source.lifecycle === 'active')
+      && relationProposalOwnsEdge(proposal, repository.getEdge(agentId, proposal.result_edge_id)),
     writePreview: {
       relation: clean(proposal.relation),
       direction: clean(proposal.direction),
@@ -471,6 +504,7 @@ function relationDetail(repository, agentId, proposal) {
       toMemoryId: clean(proposal.to_memory_id),
       weight: Number(proposal.weight || 0),
       rationale: clean(proposal.rationale),
+        scope: clean(proposal.metadata?.scope),
     },
     currentState: null,
     observations: [],
@@ -502,20 +536,31 @@ export function buildReviewProposalDetail({ repository, agentId, envelope }) {
     ? reportedStateDetail(repository, agentId, proposal)
     : type === "preference-state"
     ? preferenceDetail(repository, agentId, proposal)
+    : type === 'state-promotion'
+    ? statePromotionDetail(repository, agentId, proposal)
     : type === "structure"
       ? structureDetail(repository, agentId, proposal)
       : relationDetail(repository, agentId, proposal);
   const canRetryLongTermExtraction = Boolean(detail.maintenanceFailure?.canRetryLongTermExtraction);
+  const reportedPreference = type === 'reported-state' && proposal.state_family === 'preference';
+  const preference = reportedPreference || type === 'preference-state';
+  const promotion = proposal.metadata?.preferencePromotionApplication;
   return {
     ...proposalSummary(type, proposal),
     proposal,
     ...detail,
     permissions: {
       canAccept: proposal.review_state === "pending"
+        && !detail.evidenceSuspended
+        && (!preference || detail.applied)
+        && (type !== 'state-promotion' || !promotion || detail.applied)
         && (type !== "maintenance-failure"
           || (detail.reviewableCandidateCount > 0 && !canRetryLongTermExtraction)),
-      canDismiss: proposal.review_state === "pending",
-      canRevoke: type === "relation" && proposal.review_state === "accepted",
+      canDismiss: proposal.review_state === "pending" && (type !== 'state-promotion' || !promotion?.ended),
+      canRevoke: proposal.review_state === "accepted" && (type === 'state-promotion'
+        ? Boolean(promotion ? !promotion.ended : detail.applied)
+        : (type === "relation" || type === 'structure' || type === 'reported-state' || preference)
+          && (type === 'reported-state' ? Boolean(withdrawableReportedStateMemory(repository, proposal)) : detail.applied)),
       canRetryLongTermExtraction,
     },
   };

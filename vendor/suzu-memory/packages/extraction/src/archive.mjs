@@ -7,21 +7,31 @@ import { fileURLToPath } from "node:url";
 import {
   applyMemoryCandidate,
   enqueueMemoryMaintenanceTasks,
+  entityLabelKey,
+  entityLabelOccurs,
+  executionEventSourceView,
+  extractedMemoryWorld,
   isStatefulMemoryKind,
+  isCurrentEvidenceSource,
   MAINTENANCE_TASK_TYPES,
+  MEMORY_STATE_FAMILIES,
   normalizeStateAnalysisTargetSpec,
+  sourceCalendarTimeKnown, storedPersonText,
 } from "@suzu-memory/core";
 import {
   buildArchivedUtteranceIdentity,
 } from "./utterance-evidence.mjs";
-import { buildExtractionParticipants, resolveExtractionActor } from './participant-identity.mjs';
-import { createExtractionTimeValidator } from './temporal-evidence.mjs';
+import { collectExtractionActors, resolveExtractionActor } from './participant-identity.mjs';
+import { checkExtractionSourceRefs, normalizeExtractionLanguage } from './prompt.mjs';
+import { normalizeExtractionTime } from './temporal-evidence.mjs';
+import { RELATIONSHIP_JUDGMENT_GUIDANCE } from './relationship-judgment.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
 
 export function loadLongTermExtractionSystemPrompt(systemPromptPath = DEFAULT_PROMPT_PATH) {
-  return fs.readFileSync(systemPromptPath, "utf8").trim();
+  const prompt = fs.readFileSync(systemPromptPath, "utf8").trim();
+  return systemPromptPath === DEFAULT_PROMPT_PATH ? `${prompt}\n\n${RELATIONSHIP_JUDGMENT_GUIDANCE}` : prompt;
 }
 
 function clean(value) {
@@ -29,16 +39,21 @@ function clean(value) {
 }
 
 function sourceTimeMetadata(generated, referenced) {
-  return !generated.eventDate && !generated.eventStart && !generated.eventEnd
-    && referenced.some(item => item.message.sourceMetadata?.sourceTimeKnown === false)
-    ? { sourceTimeKnown: false } : {};
+  const ref = generated.eventTimeSourceRef, sourceId = generated.metadata?.eventTimeSourceId;
+  const anchor = (ref || sourceId) && referenced.find(({ message, source }) =>
+    (ref && message.memoryRef === ref) || source.id === sourceId);
+  const range = anchor && generated.eventTimeRange;
+  return {
+    ...(anchor ? { eventTimeSourceId: anchor.source.id } : {}),
+    ...(range ? { eventTimeRange: range } : {}),
+    ...(!generated.eventDate && !generated.eventStart && !generated.eventEnd && !range
+      && referenced.some(item => item.message.sourceMetadata?.sourceTimeKnown === false)
+      ? { sourceTimeKnown: false } : {}),
+  };
 }
 
 function sourceLanguage(value) {
-  const normalized = clean(value).toLowerCase();
-  return ["zh", "en", "mixed", "unknown"].includes(normalized)
-    ? normalized
-    : "unknown";
+  return normalizeExtractionLanguage(value) || 'unknown';
 }
 
 function referencedSourceLanguage(referenced = []) {
@@ -47,6 +62,25 @@ function referencedSourceLanguage(referenced = []) {
     .filter((value) => value !== "unknown"));
   if (languages.size === 1) return [...languages][0];
   return languages.size > 1 ? "mixed" : "unknown";
+}
+
+function collectSourceEntityMentions(byRef, candidate, referenced) {
+  const add = (ref, id) => {
+    if (!byRef.has(ref)) byRef.set(ref, new Set());
+    byRef.get(ref).add(id);
+  };
+  const literal = [];
+  for (const mention of candidate.entityMentionEvidence || []) {
+    if (mention.sourceRef) add(mention.sourceRef, mention.entityId);
+    else literal.push(mention);
+  }
+  if (!literal.length) return;
+  for (const { message } of referenced) {
+    const text = entityLabelKey(message.text);
+    for (const { entityId, labels } of literal) {
+      if (labels?.some(label => entityLabelOccurs(text, entityLabelKey(label)))) add(message.memoryRef, entityId);
+    }
+  }
 }
 
 function stableId(prefix, ...parts) {
@@ -71,7 +105,7 @@ function actorIdentityKeys(agentId, identity = {}) {
   return {
     primaryUserId: clean(identity?.primaryUserId ?? "user"),
     companionId: clean(identity?.companionId) || clean(agentId),
-    participants: identity.participants || [],
+    participants: (identity.participants || []).map(({ actorRole, actorKey, name, aliases }) => ({ actorRole, actorKey, name, aliases })),
     unresolvedActorScope: clean(identity.unresolvedActorScope),
     ...(identity.eventSourceIdentity ? { eventSourceIdentity: true } : {}),
   };
@@ -117,6 +151,7 @@ export function resolveExtractedCandidateStateTarget(candidate, agentId, identit
       direction: "holder_to_counterpart",
       ...(target.counterpartEntityId ? { counterpartEntityId: target.counterpartEntityId, counterpartKind: target.counterpartKind } : {}),
       ...(target.relationshipDimension ? { relationshipDimension: target.relationshipDimension } : {}),
+      ...(target.roleCode ? { roleCode: target.roleCode } : {}),
     }, { allowEmpty: false });
   }
   if (candidate.stateFamily === "affective_association") {
@@ -277,14 +312,12 @@ function storeProvisionalEvidence({
     agentId,
     kind: generated.kind,
     layer: "provisional",
-    title: generated.title,
-    content: generated.content,
+    title: storedPersonText(generated.title, generated.personSpans?.title),
+    content: storedPersonText(generated.content, generated.personSpans?.content),
     subjectRole: generated.subjectRole,
     subjectKey: subjectKeyFor(generated, agentId, actorKeys),
     canonicalKey: generated.canonicalKey,
-    reality: generated.reality,
-    worldId: clean(referenced[0]?.message?.worldId) || "primary",
-    worldFrame: clean(referenced[0]?.message?.worldFrame) || "unknown",
+    ...extractedMemoryWorld(generated, referenced[0]?.message),
     evidenceMode: generated.evidenceMode,
     representationLayer: generated.evidenceMode === "inferred" && isStatefulMemoryKind(generated.kind)
       ? "inferred" : "unspecified",
@@ -316,6 +349,7 @@ function storeProvisionalEvidence({
       ingestionDecisionId: decisionId,
       reviewReasonCodes: reasons,
       subjectName: generated.subjectName,
+      ...(generated.stateFamily === 'identity' && generated.stateTarget && { stateTarget: generated.stateTarget }),
       sourceEvidenceMode: generated.evidenceMode,
       sourceRefs: generated.sourceRefs,
       extractionBatchId: batchId,
@@ -342,6 +376,7 @@ export function fallbackStateAnalysisToProvisionalReview({
   repository,
   request,
   reason = "state-analysis-specialist-failed",
+  preferenceAccumulationErrorCode,
   recordedAt = new Date().toISOString(),
 } = {}) {
   if (!repository || !request) {
@@ -356,29 +391,35 @@ export function fallbackStateAnalysisToProvisionalReview({
     throw new Error("State analysis fallback could not find its ingestion decision.");
   }
   const generated = { ...decision.candidate, canonicalKey: request.canonical_key };
-  const referenced = decision.sourceIds.map((sourceId, index) => {
-    const source = repository.getSource(sourceId);
-    if (!source) throw new Error(`State analysis fallback source is missing: ${sourceId}`);
-    const memoryId = request.memoryIds[index] || request.memoryIds[0] || "";
-    const speaker = memoryId ? repository.listMemoryRoles(memoryId).find(role => role.role === "speaker") : null;
-    return {
-      source,
-      memoryId,
-      message: {
-        role: source.metadata?.role,
-        speakerIdentity: speaker ? { actorRole: speaker.actor_role, actorKey: speaker.actor_key } : null,
-        worldId: source.world_id,
-        worldFrame: source.world_frame,
-        archiveWindowId: source.metadata?.archiveWindowId,
-        sourceLanguage: source.metadata?.sourceLanguage,
-      },
-    };
-  });
   const fallbackReason = "state-analysis-specialist-fallback";
   // Preserve the extraction decision's identity when an invalid request binding
   // is sent back to review; never reassign the original candidate's subject.
   const actorIdentity = decision.candidate.metadata?.actorIdentity || request.metadata?.actorIdentity || {};
   return repository.transaction(() => {
+    const bySource = new Map();
+    for (const memoryId of request.memoryIds) {
+      const detail = repository.getMemoryDetail(request.agent_id, memoryId);
+      const speaker = detail?.roles.find(role => role.role === 'speaker');
+      for (const source of detail?.sources || []) {
+        if (!isCurrentEvidenceSource(detail.memory, source)) continue;
+        const original = detail.memory.kind !== 'utterance' || (source.relation === 'verbatim' && source.content === detail.memory.content);
+        bySource.set(source.id, { source, memoryId, original, message: {
+          role: source.metadata?.role,
+          speakerIdentity: speaker ? { actorRole: speaker.actor_role, actorKey: speaker.actor_key } : null,
+          worldId: source.world_id, worldFrame: source.world_frame,
+          archiveWindowId: source.metadata?.archiveWindowId, sourceLanguage: source.metadata?.sourceLanguage,
+        } });
+      }
+    }
+    const referenced = decision.sourceIds.map(sourceId => bySource.get(sourceId));
+    if (!referenced.length || referenced.some(item => !item)) return { provisional: null, decision,
+      request: repository.resolveStateAnalysisRequest({ agentId: request.agent_id, requestId: request.id,
+        status: 'cancelled', errorMessage: 'State analysis source changed.', metadata: { outcome: 'source-invalidated' },
+        resolvedAt: recordedAt }) };
+    if (referenced.some(item => !item.original)) return { provisional: null, decision,
+      request: repository.resolveStateAnalysisRequest({ agentId: request.agent_id, requestId: request.id,
+        status: 'completed', errorMessage: 'Edited evidence cannot publish the original extraction as a fallback.',
+        metadata: { outcome: 'stale-extraction-fallback' }, resolvedAt: recordedAt }) };
     const provisional = storeProvisionalEvidence({
       repository,
       agentId: request.agent_id,
@@ -421,6 +462,7 @@ export function fallbackStateAnalysisToProvisionalReview({
         fallbackReason,
         provisionalMemoryId: provisional.id,
         ingestionDecisionId: decision.id,
+        ...(preferenceAccumulationErrorCode && { preferenceAccumulationErrorCode }),
       },
     });
     return {
@@ -431,7 +473,220 @@ export function fallbackStateAnalysisToProvisionalReview({
   });
 }
 
-export function archiveLongTermEvidence({
+const MAXIMUM_ADJACENT_TURN_GAP_MS = 2 * 60 * 60 * 1_000;
+
+function archiveConversationKey(source) {
+  const metadata = source.metadata || {};
+  const event = metadata.eventMetadata || {};
+  const window = clean(metadata.archiveContinuityId) || clean(metadata.archiveWindowId) || clean(event.memoryWindow?.id);
+  const host = event.host;
+  const product = metadata.eventSource || event.eventSource;
+  // The persisted input metadata retains the host's conversation identity
+  // even when the extraction call did not have an explicit archive window.
+  // "conversation" is the archive planner's default for unsourced events.
+  if (window && (window !== 'conversation' || event.memoryWindow?.id)) {
+    return JSON.stringify(['window', window, product?.owner, product?.spaceId, host?.id, host?.sessionId]);
+  }
+  if (product?.owner && product.spaceId) return JSON.stringify(['space', product.owner, product.spaceId]);
+  return host?.id && host.sessionId ? JSON.stringify(['host', host.id, host.sessionId]) : '';
+}
+
+function continuousUtteranceSources(previous, current, { crossBatch = false } = {}) {
+  if (previous.lifecycle !== 'active' || current.lifecycle !== 'active') return false;
+  if (previous.world_id !== current.world_id || previous.world_frame !== current.world_frame) return false;
+  const beforeKey = archiveConversationKey(previous), afterKey = archiveConversationKey(current);
+  if (beforeKey !== afterKey || (crossBatch && !afterKey)) return false;
+  if (!sourceCalendarTimeKnown(previous) || !sourceCalendarTimeKnown(current)) return !crossBatch;
+  const gap = Date.parse(current.occurred_at) - Date.parse(previous.occurred_at);
+  return Number.isFinite(gap) ? gap >= (crossBatch ? 1 : 0) && gap <= MAXIMUM_ADJACENT_TURN_GAP_MS : !crossBatch;
+}
+
+function linkArchivedUtteranceSequence(repository, agentId, evidence, archivedEvidence) {
+  let predecessors, view;
+  for (const [index, current] of evidence.entries()) {
+    if (current.source.lifecycle !== 'active') continue;
+    const previous = evidence[index - 1];
+    let from;
+    if (previous && continuousUtteranceSources(previous.source, current.source)) {
+      if (archivedEvidence?.has(previous.message.id) && archivedEvidence.has(current.message.id)) continue;
+      from = previous.memoryId;
+    } else if ((!previous || previous.message.archiveWindowId !== current.message.archiveWindowId)
+      && sourceCalendarTimeKnown(current.source) && archiveConversationKey(current.source)) {
+      const instant = Date.parse(current.source.occurred_at);
+      if (!Number.isFinite(instant)) continue;
+      predecessors ??= repository.database.prepare(`SELECT node.id AS memoryId, source.* FROM source_records source
+        JOIN memory_sources link ON link.source_id = source.id AND link.relation = 'verbatim'
+        JOIN memory_nodes node ON node.id = link.memory_id AND node.agent_id = source.agent_id
+        WHERE source.agent_id = ? AND source.world_id = ? AND source.world_frame = ? AND source.lifecycle = 'active'
+          AND source.occurred_at >= ? AND source.occurred_at < ?
+          AND node.kind = 'utterance' AND node.status = 'active' AND node.reality = 'real'
+          AND node.world_id = source.world_id AND node.world_frame = source.world_frame
+          AND node.event_start = source.occurred_at AND node.content = source.content
+        ORDER BY source.occurred_at DESC, node.rowid DESC`);
+      const rows = predecessors.all(agentId, current.source.world_id, current.source.world_frame,
+        new Date(instant - MAXIMUM_ADJACENT_TURN_GAP_MS).toISOString(), current.source.occurred_at);
+      if (view === undefined && rows.length) view = executionEventSourceView(repository, agentId);
+      from = rows.find(row => (!view || (view.memoryIds.has(row.memoryId) && view.sourceIds.has(row.id)))
+        && continuousUtteranceSources({ ...row, metadata: JSON.parse(row.metadata_json) }, current.source, { crossBatch: true }))?.memoryId;
+      if (from && repository.findEdge({ agentId, fromMemoryId: from, toMemoryId: current.memoryId, relation: 'followed_by' })) continue;
+    }
+    if (!from) continue;
+    repository.upsertEdge({
+      agentId, fromMemoryId: from, toMemoryId: current.memoryId,
+      relation: "followed_by", direction: "directed", weight: 1, confidence: 1,
+      provenance: "suzu-memory-extraction-v1",
+    });
+  }
+}
+
+function archiveSourceMessages({ repository, agentId, sourceLocator, sourceKind, messages, batchId, recordedAt, conversationTopology, identity,
+  archivedEvidence }) {
+  const evidence = [];
+  let messagesArchived = 0;
+  for (const message of messages) {
+    const stored = archivedEvidence?.get(message.id);
+    if (stored) {
+      evidence.push({ ...stored, message });
+      continue;
+    }
+    const outputLanguage = normalizeExtractionLanguage(message.outputLanguage);
+    const utteranceIdentity = buildArchivedUtteranceIdentity({
+      messageRole: message.role,
+      agentId,
+      primaryUserId: identity.primaryUserId,
+      companionId: identity.companionId,
+      conversationTopology: message.conversationTopology ?? conversationTopology,
+      actualSpeaker: message.speakerIdentity || null,
+      actualParticipants: message.eventSource ? message.participants : [],
+      provenance: "suzu-memory-extraction-v1-utterance",
+    });
+    const source = repository.upsertSource({
+      agentId,
+      sourceKind: clean(message.sourceRecordKind) || sourceKind,
+      sourceLocator: clean(message.sourceLocator) || clean(sourceLocator),
+      externalId: clean(message.externalId) || message.id,
+      occurredAt: isoTimestamp(message.occurredAt || message.timestamp),
+      knownAt: isoTimestamp(message.knownAt || message.timestamp),
+      recordedAt,
+      speaker: message.speaker,
+      worldId: clean(message.worldId) || "primary",
+      worldFrame: clean(message.worldFrame) || "unknown",
+      content: message.text,
+      metadata: {
+        role: message.role,
+        sourceUuid: message.sourceUuid,
+        sourceIndex: message.sourceIndex,
+        sourceKind: message.sourceKind,
+        extractionBatchId: batchId,
+        memoryRef: message.memoryRef,
+        archiveWindowId: clean(message.archiveWindowId),
+        archiveContinuityId: clean(message.archiveContinuityId),
+        participants: Array.isArray(message.participants) ? message.participants : [],
+        inputEventId: clean(message.inputEventId),
+        inputEventIds: Array.isArray(message.inputEventIds)
+          ? message.inputEventIds.map(clean).filter(Boolean)
+          : [clean(message.inputEventId)].filter(Boolean),
+        ...(message.sourceMetadata && typeof message.sourceMetadata === "object"
+          ? message.sourceMetadata
+          : {}),
+        speakerIdentity: utteranceIdentity.subjectKey ? {
+          actorRole: utteranceIdentity.subjectRole,
+          actorKey: utteranceIdentity.subjectKey,
+        } : null,
+        sourceLanguage: sourceLanguage(message.sourceLanguage),
+        ...(outputLanguage ? { outputLanguage } : {}),
+        causalExcerpt: message.causalExcerpt,
+      },
+    });
+    const memoryId = stableId("mem", agentId, "utterance", message.id);
+    repository.upsertMemory({
+      id: memoryId,
+      agentId,
+      kind: "utterance",
+      layer: "evidence",
+      content: message.text,
+      subjectRole: utteranceIdentity.subjectRole,
+      subjectKey: utteranceIdentity.subjectKey,
+      reality: "real",
+      evidenceMode: "imported",
+      temporalState: "historical",
+      eventStart: isoTimestamp(message.occurredAt || message.timestamp),
+      knownAt: isoTimestamp(message.knownAt || message.timestamp),
+      recordedAt,
+      perspective: message.role,
+      worldId: clean(message.worldId) || "primary",
+      worldFrame: clean(message.worldFrame) || "unknown",
+      importance: 0.25,
+      actorRoles: utteranceIdentity.actorRoles,
+      metadata: {
+        sourceKind: message.sourceKind,
+        ...(message.sourceMetadata?.sourceTimeKnown === false ? { sourceTimeKnown: false } : {}),
+        speaker: message.speaker,
+        extractionBatchId: batchId,
+        archiveWindowId: clean(message.archiveWindowId),
+        archiveContinuityId: clean(message.archiveContinuityId),
+        sourceLanguage: sourceLanguage(message.sourceLanguage),
+        ...(outputLanguage ? { outputLanguage } : {}),
+        inputEventIds: Array.isArray(message.inputEventIds)
+          ? message.inputEventIds.map(clean).filter(Boolean)
+          : [clean(message.inputEventId)].filter(Boolean),
+        ...(message.logicalEvent ? { logicalEvent: message.logicalEvent } : {}),
+        ...(message.eventSource ? { eventSource: message.eventSource, conversationTopology: message.conversationTopology } : {}),
+      },
+    });
+    repository.linkSource(memoryId, source.id, "verbatim", {
+      authority: "verbatim_record",
+      sourceTrust: 1,
+      evidenceStrength: 1,
+      provenance: "suzu-memory-extraction-v1",
+    });
+    evidence.push({ source, message, memoryId });
+    messagesArchived++;
+  }
+  linkArchivedUtteranceSequence(repository, agentId, evidence, archivedEvidence);
+  return { evidence, messagesArchived };
+}
+
+export function readArchivedExtractionEvidence(repository, agentId, message) {
+  const memoryId = stableId('mem', agentId, 'utterance', message.id);
+  const memory = repository.getMemory(memoryId);
+  if (!memory || memory.agent_id !== agentId || memory.kind !== 'utterance' || memory.content !== clean(message.text)) return null;
+  const occurredAt = isoTimestamp(message.occurredAt || message.timestamp);
+  const knownAt = isoTimestamp(message.knownAt || message.timestamp);
+  const speaker = message.speakerIdentity;
+  if (memory.event_start !== occurredAt || (knownAt && memory.known_at !== knownAt)
+    || (speaker?.actorKey && (memory.subject_role !== speaker.actorRole || memory.subject_key !== speaker.actorKey))) return null;
+  const source = repository.listMemorySources(memoryId).find(item => isCurrentEvidenceSource(memory, item)
+    && item.relation === 'verbatim' && item.content === memory.content
+    && item.occurred_at === occurredAt && (!knownAt || item.known_at === knownAt)
+    && item.speaker === clean(message.speaker) && item.world_id === (clean(message.worldId) || 'primary')
+    && item.world_frame === (clean(message.worldFrame) || 'unknown'));
+  return source ? { source, message, memoryId } : null;
+}
+
+function readArchivedSourceMessages({ repository, agentId, messages }) {
+  const evidence = messages.map(message => {
+    const item = readArchivedExtractionEvidence(repository, agentId, message);
+    if (!item) throw new Error('Extraction repair requires the unchanged archived original message: ' + message.id);
+    return item;
+  });
+  return { evidence, messagesArchived: 0 };
+}
+
+export function archiveLongTermEvidence(input) {
+  return writeLongTermEvidence(input, archiveSourceMessages, true);
+}
+
+// Ingestion passes memories validated against this batch's source messages.
+export function archiveValidatedLongTermEvidence(input) {
+  return writeLongTermEvidence(input, archiveSourceMessages, false);
+}
+
+export function archiveRepairedLongTermEvidence(input) {
+  return writeLongTermEvidence(input, readArchivedSourceMessages, false);
+}
+
+function writeLongTermEvidence({
   repository,
   agentId,
   sourceLocator = "",
@@ -444,23 +699,31 @@ export function archiveLongTermEvidence({
   conversationTopology,
   identity = {},
   timeZone,
-}) {
-  const validateTime = createExtractionTimeValidator(messages, timeZone);
-  identity = { ...identity, participants: identity.participants || buildExtractionParticipants(messages, { ...identity, agentId }) };
+  archivedEvidence,
+  extractionReceipt,
+}, prepareSources, verifyEvidence) {
+  identity = { ...identity, participants: identity.participants || collectExtractionActors(messages, { ...identity, agentId }) };
   if (messages.some(message => message.eventSource)) {
     identity = { ...identity, eventSourceIdentity: true };
   }
-  const sourceByRef = new Map();
-  const messageMemories = [];
-  const results = [];
-  repository.transaction(() => {
-    const bindEntities = createExtractionEntityBinder(repository, agentId, generatedMemories, identity.participants, batchId);
+  return repository.transaction(() => {
+    const { evidence, messagesArchived } = prepareSources({
+      repository, agentId, sourceLocator, sourceKind, messages, batchId, recordedAt, conversationTopology, identity, archivedEvidence,
+    });
+    const sourceByRef = new Map(evidence.map(item => [item.message.memoryRef, item]));
+    const bindEntities = createExtractionEntityBinder(repository, agentId, generatedMemories, identity.participants, batchId, sourceByRef);
+    const findSourceMessage = ref => sourceByRef.get(ref)?.message;
+    const sourceEntityMentions = new Map();
+    const results = [];
     const keepResult = (candidateIndex, generated, result, referenced = []) => {
+      const { relationshipJudgment, ...candidate } = generated;
       const recorded = {
         candidateIndex,
         ...result,
         sourceRefs: generated.sourceRefs,
-        candidate: { ...generated, metadata: { ...generated.metadata, actorIdentity: actorIdentityKeys(agentId, identity) } },
+        candidate: { ...candidate, metadata: {
+          ...generated.metadata, ...sourceTimeMetadata(generated, referenced), actorIdentity: actorIdentityKeys(agentId, identity),
+        } },
       };
       const provisional = recorded.status === "review"
         ? storeProvisionalEvidence({
@@ -475,8 +738,11 @@ export function archiveLongTermEvidence({
             identity,
           })
         : null;
-      for (const memoryId of new Set([...referenced.map(item => item.memoryId), result.memoryId, provisional?.id].filter(Boolean))) {
-        repository.linkMemoryEntities({ memoryId, entityIds: generated.entityIds || [] });
+      if (result.memoryId) {
+        repository.linkMemoryEntities({ memoryId: result.memoryId, entityIds: generated.entityIds || [] });
+      }
+      if (result.memoryId || result.stateAnalysisRequestId) {
+        collectSourceEntityMentions(sourceEntityMentions, generated, referenced);
       }
       const decision = repository.recordIngestionDecision({
         agentId,
@@ -496,116 +762,6 @@ export function archiveLongTermEvidence({
       recorded.provisionalMemoryId = provisional?.id || "";
       results.push(recorded);
     };
-    for (const message of messages) {
-      const utteranceIdentity = buildArchivedUtteranceIdentity({
-        messageRole: message.role,
-        agentId,
-        primaryUserId: identity.primaryUserId,
-        companionId: identity.companionId,
-        conversationTopology: message.conversationTopology ?? conversationTopology,
-        actualSpeaker: message.speakerIdentity || null,
-        actualParticipants: message.eventSource ? message.participants : [],
-        provenance: "suzu-memory-extraction-v1-utterance",
-      });
-      const source = repository.upsertSource({
-        agentId,
-        sourceKind: clean(message.sourceRecordKind) || sourceKind,
-        sourceLocator: clean(message.sourceLocator) || clean(sourceLocator),
-        externalId: clean(message.externalId) || message.id,
-        occurredAt: isoTimestamp(message.occurredAt || message.timestamp),
-        knownAt: isoTimestamp(message.knownAt || message.timestamp),
-        recordedAt,
-        speaker: message.speaker,
-        worldId: clean(message.worldId) || "primary",
-        worldFrame: clean(message.worldFrame) || "unknown",
-        content: message.text,
-        metadata: {
-          role: message.role,
-          sourceUuid: message.sourceUuid,
-          sourceIndex: message.sourceIndex,
-          sourceKind: message.sourceKind,
-          extractionBatchId: batchId,
-          memoryRef: message.memoryRef,
-          archiveWindowId: clean(message.archiveWindowId),
-          archiveContinuityId: clean(message.archiveContinuityId),
-          participants: Array.isArray(message.participants) ? message.participants : [],
-          inputEventId: clean(message.inputEventId),
-          inputEventIds: Array.isArray(message.inputEventIds)
-            ? message.inputEventIds.map(clean).filter(Boolean)
-            : [clean(message.inputEventId)].filter(Boolean),
-          ...(message.sourceMetadata && typeof message.sourceMetadata === "object"
-            ? message.sourceMetadata
-            : {}),
-          sourceLanguage: sourceLanguage(message.sourceLanguage),
-          causalExcerpt: message.causalExcerpt,
-        },
-      });
-      const memoryId = stableId("mem", agentId, "utterance", message.id);
-      repository.upsertMemory({
-        id: memoryId,
-        agentId,
-        kind: "utterance",
-        layer: "evidence",
-        content: message.text,
-        subjectRole: utteranceIdentity.subjectRole,
-        subjectKey: utteranceIdentity.subjectKey,
-        reality: "real",
-        evidenceMode: "imported",
-        temporalState: "historical",
-        eventStart: isoTimestamp(message.occurredAt || message.timestamp),
-        knownAt: isoTimestamp(message.knownAt || message.timestamp),
-        recordedAt,
-        perspective: message.role,
-        worldId: clean(message.worldId) || "primary",
-        worldFrame: clean(message.worldFrame) || "unknown",
-        importance: 0.25,
-        actorRoles: utteranceIdentity.actorRoles,
-        metadata: {
-          sourceKind: message.sourceKind,
-          ...(message.sourceMetadata?.sourceTimeKnown === false ? { sourceTimeKnown: false } : {}),
-          speaker: message.speaker,
-          extractionBatchId: batchId,
-          archiveWindowId: clean(message.archiveWindowId),
-          archiveContinuityId: clean(message.archiveContinuityId),
-          sourceLanguage: sourceLanguage(message.sourceLanguage),
-          inputEventIds: Array.isArray(message.inputEventIds)
-            ? message.inputEventIds.map(clean).filter(Boolean)
-            : [clean(message.inputEventId)].filter(Boolean),
-          ...(message.logicalEvent ? { logicalEvent: message.logicalEvent } : {}),
-          ...(message.eventSource ? { eventSource: message.eventSource, conversationTopology: message.conversationTopology } : {}),
-        },
-      });
-      repository.linkSource(memoryId, source.id, "verbatim", {
-        authority: "verbatim_record",
-        sourceTrust: 1,
-        evidenceStrength: 1,
-        provenance: "suzu-memory-extraction-v1",
-      });
-      sourceByRef.set(message.memoryRef, { source, message, memoryId });
-      messageMemories.push({
-        memoryId,
-        archiveWindowId: clean(message.archiveWindowId),
-        archiveContinuityId: clean(message.archiveContinuityId),
-      });
-    }
-    for (let index = 1; index < messageMemories.length; index += 1) {
-      const previous = messageMemories[index - 1];
-      const current = messageMemories[index];
-      const sameWindow = previous.archiveWindowId === current.archiveWindowId;
-      const sameExplicitContinuity = previous.archiveContinuityId
-        && previous.archiveContinuityId === current.archiveContinuityId;
-      if (!sameWindow && !sameExplicitContinuity) continue;
-      repository.upsertEdge({
-        agentId,
-        fromMemoryId: previous.memoryId,
-        toMemoryId: current.memoryId,
-        relation: "followed_by",
-        direction: "directed",
-        weight: 1,
-        confidence: 1,
-        provenance: "suzu-memory-extraction-v1",
-      });
-    }
 
     if (!Number.isSafeInteger(candidateIndexOffset) || candidateIndexOffset < 0
       || !Number.isSafeInteger(candidateIndexOffset + generatedMemories.length)) {
@@ -621,14 +777,17 @@ export function archiveLongTermEvidence({
       const referencedWorlds = new Set(referenced.map(({ message }) => (
         `${clean(message.worldFrame) || "unknown"}\u001f${clean(message.worldId) || "primary"}`
       )));
-      if (referencedWorlds.size === 1) generated = { ...generated,
-        worldId: clean(referenced[0].message.worldId) || 'primary',
-        worldFrame: clean(referenced[0].message.worldFrame) || 'unknown' };
+      if (referencedWorlds.size === 1) generated = { ...generated, ...extractedMemoryWorld(generated, referenced[0].message) };
       identity = { ...identity, unresolvedActorScope: stableId('evidence', agentId,
         ...referenced.map(item => item.source.id).sort()) };
+      // A habit or other non-belief state belongs to its subject. The person
+      // reporting it is already recorded by the source speaker identity.
+      const nonBeliefState = generated.kind === 'belief_state' && MEMORY_STATE_FAMILIES.includes(generated.stateFamily)
+        && generated.stateFamily !== 'belief';
+      const actorRoles = nonBeliefState ? generated.actorRoles.filter(actor => actor.role !== 'belief_holder') : generated.actorRoles;
       generated = { ...generated, subjectKey: subjectKeyFor(generated, agentId, identity),
         subjectIdentityStatus: resolveExtractionActor({ role: generated.subjectRole, key: generated.subjectKey, name: generated.subjectName, status: generated.subjectIdentityStatus }, { ...identity, agentId }).status,
-        actorRoles: generated.actorRoles.map(actor => { const person = resolveExtractionActor({ role: actor.actorRole, key: actor.actorKey, name: actor.actorName, status: actor.identityStatus }, { ...identity, agentId });
+        actorRoles: actorRoles.map(actor => { const person = resolveExtractionActor({ role: actor.actorRole, key: actor.actorKey, name: actor.actorName, status: actor.identityStatus }, { ...identity, agentId });
           return { ...actor, actorKey: person.key, identityStatus: person.status }; }),
         ...(generated.stateTarget ? { stateTarget: { ...generated.stateTarget } } : {}) };
       for (const prefix of ['object', 'counterpart', 'trigger']) {
@@ -636,39 +795,35 @@ export function archiveLongTermEvidence({
         const person = resolveExtractionActor({ role: generated.stateTarget[`${prefix}Role`], key: generated.stateTarget[`${prefix}Key`], name: generated.stateTarget[`${prefix}Name`], status: generated.stateTarget[`${prefix}IdentityStatus`] }, { ...identity, agentId });
         generated.stateTarget[`${prefix}Key`] = person.key; generated.stateTarget[`${prefix}IdentityStatus`] = person.status;
       }
-      const missingRefs = generated.sourceRefs.filter((reference) => !sourceByRef.has(reference));
-      if (missingRefs.length) {
-        keepResult(candidateIndex, generated, {
-          status: "reject",
-          reasons: ["unknown-source-ref"],
-          missingRefs,
-        }, referenced);
-        continue;
-      }
-      try {
-        validateTime(generated);
-      } catch (error) {
-        if (error.code !== 'MEMORY_EXTRACTION_TIME_CONFLICT') throw error;
-        keepResult(candidateIndex, generated, {
-          status: 'review', reasons: ['source-time-conflict'], timeConflict: error.message,
-        }, referenced);
-        continue;
-      }
-      const referencedArchiveWindows = new Set(referenced.map(({ message }) => (
-        clean(message.archiveWindowId) || "__legacy_single_window__"
-      )));
-      if (referencedArchiveWindows.size > 1) {
-        keepResult(candidateIndex, generated, {
-          status: "reject",
-          reasons: ["cross-window-evidence"],
-        }, referenced);
-        continue;
+      if (verifyEvidence) {
+        const sourceIssue = checkExtractionSourceRefs(generated.sourceRefs, findSourceMessage);
+        if (sourceIssue) {
+          keepResult(candidateIndex, generated, {
+            status: "reject",
+            reasons: [sourceIssue.reason],
+            ...(sourceIssue.missingRefs ? { missingRefs: sourceIssue.missingRefs } : {}),
+          }, referenced);
+          continue;
+        }
+        const statedTime = normalizeExtractionTime({
+          date: generated.eventDate, start: generated.eventStart, end: generated.eventEnd, range: generated.eventTimeRange,
+          sourceRef: generated.eventTimeSourceRef,
+        }, timeZone);
+        const time = statedTime?.sourceRef && !generated.sourceRefs.includes(statedTime.sourceRef) ? null : statedTime;
+        generated = { ...generated, eventDate: time?.date || '', eventStart: time?.start || '', eventEnd: time?.end || '',
+          ...(generated.eventTimeRange ? { eventTimeRange: time?.range || null } : {}),
+          ...(generated.eventTimeSourceRef ? { eventTimeSourceRef: time?.sourceRef || '' } : {}) };
       }
       if (referencedWorlds.size > 1) {
         keepResult(candidateIndex, generated, {
           status: "review",
           reasons: ["mixed-world-evidence-needs-resolution"],
         }, referenced);
+        continue;
+      }
+      if (generated.entityMentions?.some(mention => mention.entityId && mention.evidence?.sourceRef
+        && !sourceByRef.has(mention.evidence.sourceRef))) {
+        keepResult(candidateIndex, generated, { status: 'reject', reasons: ['unknown-person-source-ref'] }, referenced);
         continue;
       }
       generated = bindEntities(generated, { reality: generated.reality,
@@ -703,6 +858,8 @@ export function archiveLongTermEvidence({
           continue;
         }
         const targetSpec = resolveExtractedCandidateStateTarget(generated, agentId, identity);
+        const judgment = generated.relationshipJudgment;
+        const samePerson = judgment?.samePerson;
         if (generated.stateFamily === "relationship"
           && targetSpec.counterpartRole === generated.subjectRole
           && targetSpec.counterpartKey === subjectKey) {
@@ -737,6 +894,10 @@ export function archiveLongTermEvidence({
             sourceLanguage: referencedSourceLanguage(referenced),
             generator: "suzu-memory-extraction-v1-state-target",
             actorIdentity: actorIdentityKeys(agentId, identity),
+            ...(judgment && { relationshipJudgment: { ...judgment,
+              temporalState: generated.temporalState, confidence: generated.confidence,
+              ...(samePerson && { samePerson: { ...samePerson, sourceId: sourceByRef.get(samePerson.sourceRef).source.id } }),
+            }, extractionReceipt }),
           },
           createdAt: recordedAt,
         });
@@ -753,6 +914,7 @@ export function archiveLongTermEvidence({
         kind: generated.kind,
         title: generated.title,
         content: generated.content,
+        personSpans: generated.personSpans,
         subjectRole: generated.subjectRole,
         subjectKey: subjectKeyFor(generated, agentId, identity),
         canonicalKey: generated.canonicalKey,
@@ -778,6 +940,7 @@ export function archiveLongTermEvidence({
         metadata: {
           entityIds: generated.entityIds,
           subjectName: generated.subjectName,
+          ...(generated.kind === 'reflection' && generated.stateTarget && { reflectionTarget: generated.stateTarget }),
           ...sourceTimeMetadata(generated, referenced),
           sourceRefs: generated.sourceRefs,
           inputEventTypes: [...new Set(referenced.map((item) => clean(item.message.sourceKind))
@@ -808,17 +971,20 @@ export function archiveLongTermEvidence({
         memoryId: result.memory?.id || "",
       }, referenced);
     }
+    for (const [ref, ids] of sourceEntityMentions) {
+      repository.linkMemoryEntities({ memoryId: sourceByRef.get(ref).memoryId, entityIds: [...ids] });
+    }
+    return {
+      messagesArchived,
+      utteranceMemoryIds: evidence.map(item => item.memoryId),
+      candidateResults: results,
+      memoriesStored: results.filter((result) => (
+        ["created", "reinforced", "update", "correct", "contradict", "complete", "cancel"]
+          .includes(result.status)
+      )).length,
+      memoriesForReview: results.filter((result) => result.status === "review").length,
+      memoriesRejected: results.filter((result) => result.status === "reject").length,
+      stateAnalysisRequestsQueued: results.filter((result) => result.stateAnalysisRequestId).length,
+    };
   });
-  return {
-    messagesArchived: messages.length,
-    utteranceMemoryIds: messageMemories.map((item) => item.memoryId),
-    candidateResults: results,
-    memoriesStored: results.filter((result) => (
-      ["created", "reinforced", "update", "correct", "contradict", "complete", "cancel"]
-        .includes(result.status)
-    )).length,
-    memoriesForReview: results.filter((result) => result.status === "review").length,
-    memoriesRejected: results.filter((result) => result.status === "reject").length,
-    stateAnalysisRequestsQueued: results.filter((result) => result.stateAnalysisRequestId).length,
-  };
 }

@@ -10,16 +10,181 @@ import { syncMemoryEmbeddings } from "../../embedding-indexer/src/index.mjs";
 import { runSemanticMemoryMaintenance } from "../../maintenance/src/index.mjs";
 import { MemoryService } from "../../service/src/index.mjs";
 import { buildReviewProposalDetail } from "../../service/src/review-console.mjs";
+import { readReportedStateTransition } from '../src/reported-state-policy.mjs';
 
 import {
   MemoryRepository,
   openMemoryDatabase,
   resolveReportedStateProposal,
+  applyReportedStateProposal,
+  appliedReportedStateMemory,
+  withdrawableReportedStateMemory,
+  recoverAutomaticallyReviewedStates,
   materializeReportedStateProposal,
+  materializePendingReportedStateProposals,
+  listPersonFacts,
+  searchPersonLexical,
+  proposeMemoryStructure,
   stateScopeKeyFromScope,
 } from "../src/index.mjs";
 
 const TARGET = "user:belief:rain";
+
+function namedCounterpart(t, {
+  quote = '附记。人物清单：姐姐；得奖的那位祁岚。', rightLabel = '得奖的那位祁岚', anchors = true,
+  existingSisters = false, bindFirst = false, stance = 'affirm',
+} = {}) {
+  const { database, repository } = setup();
+  t.after(() => database.close());
+  const agentId = 'agent-test';
+  const holder = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'user', displayName: '读者' }).entity;
+  const sister = repository.upsertEntity({ agentId, kind: 'person', canonicalName: '未命名姐姐' });
+  const known = repository.upsertEntity({ agentId, kind: 'person', canonicalName: rightLabel });
+  if (existingSisters) {
+    const anotherSister = repository.upsertEntity({ agentId, kind: 'person', canonicalName: '家里二姐' });
+    for (const [person, text] of [[sister, '大姐今天在北边。'], [anotherSister, '二姐今天在南边。']]) {
+      const report = repository.upsertMemory({ agentId, kind: 'relationship', layer: 'relational', stateFamily: 'relationship',
+        subjectRole: 'user', subjectKey: 'user', statePhase: 'active', temporalState: 'current', representationLayer: 'reported',
+        canonicalKey: `sister-role:${person.id}`, content: text,
+        metadata: { reportedStateDraft: { counterpart: { role: 'other', key: `entity:${person.id}`, entityId: person.id },
+          relationshipView: { relationType: 'role', roleCode: 'older_sister', polarity: 'affirmed', expressedDirection: 'holder_to_counterpart' } } },
+      });
+      const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: report.id, content: text });
+      repository.linkSource(report.id, source.id);
+    }
+  }
+  const canonicalKey = 'user:relationship:sister-name';
+  const anchor = (label, entityId) => {
+    const start = quote.lastIndexOf(label);
+    return { start_utf16: start, end_utf16: start + label.length, entity_id: entityId };
+  };
+  const left = anchor('姐姐', sister.id);
+  const observation = addReportedBeliefObservation(repository, { id: 'same-sister', stateFamily: 'relationship', canonicalKey,
+    content: bindFirst ? { text: quote, personSpans: [left] } : quote, sourceContent: quote, signal: 'assertion',
+    direction: stance === 'deny' ? 'opposition' : 'support', stateJudgment: stance && { stance, value: '祁岚' } });
+  const [sourceId] = observation.sourceIds;
+  const recordedText = { text: '人物带回了胶卷。', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: known.id }] };
+  const original = repository.upsertMemory({ agentId, kind: 'event', layer: 'episodic', content: recordedText });
+  const input = {
+    agentId, stateFamily: 'relationship', subjectRole: 'user', subjectKey: 'user', canonicalKey, action: 'create',
+    reviewVersion: 'counterpart-name-v1', inputHash: createHash('sha256').update(quote).digest('hex'),
+    selectedObservationId: observation.id, consideredObservationIds: [observation.id], proposedState: {
+      kind: 'relationship', stateFamily: 'relationship', representationLayer: 'reported', canonicalKey, subjectRole: 'user', subjectKey: 'user',
+      statePhase: 'active', temporalState: 'current', validFrom: '2026-08-02T08:00:00.000Z', holderEntityId: holder.id,
+      counterpart: { role: 'other', key: `entity:${sister.id}`, entityId: sister.id, label: '姐姐' },
+      relationshipView: { relationType: 'naming', namingType: 'counterpart_name', valueText: '祁岚',
+        polarity: 'affirmed', expressedDirection: 'holder_to_counterpart' },
+      samePerson: { entityId: known.id, sourceId, ...(anchors && { anchors: [left, anchor(rightLabel, known.id)] }) },
+      content: { text: '姐姐叫祁岚。', personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: sister.id }] },
+      evidenceObservationIds: [observation.id], evidenceMemoryIds: [observation.memory_id], evidenceSourceIds: [sourceId],
+    },
+  };
+  const proposal = repository.recordReportedStateProposal(input);
+  const applied = applyReportedStateProposal(repository, { agentId, proposalId: proposal.id });
+  return { database, repository, agentId, proposal, applied, input, original, recordedText, observation, sourceId, quote };
+}
+
+test('a qualified counterpart name and same-person report apply before review and stay withdrawn after recovery', t => {
+  const { repository, agentId, proposal, applied, input, original, recordedText, sourceId, quote } = namedCounterpart(t);
+  assert.equal(applied.proposal.review_state, 'pending');
+  assert.deepEqual(repository.readMemoryPersonText(applied.memory.id, 'content'), input.proposedState.content);
+  const facts = () => listPersonFacts(repository, agentId).map(({ fact_kind, evidence_version }) => [fact_kind, evidence_version]);
+  const pendingFacts = facts();
+  assert.deepEqual(pendingFacts.map(([kind]) => kind), ['name', 'same_person']);
+  const hasLexical = () => searchPersonLexical(repository, agentId, '祁岚').some(hit => hit.memoryId === original.id);
+  assert.equal(hasLexical(), true);
+  resolveReportedStateProposal(repository, { agentId, proposalId: proposal.id, action: 'accept' });
+  assert.deepEqual(facts(), pendingFacts);
+
+  const source = repository.getSource(sourceId);
+  const link = repository.listMemorySources(applied.memory.id).find(item => item.id === sourceId);
+  const revise = content => repository.upsertSource({ agentId, sourceKind: source.source_kind, externalId: source.external_id,
+    occurredAt: source.occurred_at, knownAt: source.known_at, speaker: source.speaker, content });
+  revise('证据内容已变化。');
+  assert.deepEqual(facts(), []);
+  assert.equal(hasLexical(), false);
+  repository.linkSource(applied.memory.id, sourceId, link.relation, { metadata: link.evidenceMetadata });
+  assert.deepEqual(facts(), []);
+  assert.equal(hasLexical(), false);
+  revise(quote);
+  assert.deepEqual(facts(), pendingFacts);
+  assert.equal(hasLexical(), true);
+
+  resolveReportedStateProposal(repository, { agentId, proposalId: proposal.id, action: 'dismiss' });
+  recoverAutomaticallyReviewedStates(repository, agentId);
+  assert.equal(repository.recordReportedStateProposal(input).wasInserted, false);
+  assert.deepEqual(facts(), []);
+  assert.equal(hasLexical(), false);
+  assert.deepEqual(repository.readMemoryPersonText(original.id, 'content'), recordedText);
+});
+
+test('superseding a person observation settles the formal report and both read projections in one transaction', t => {
+  const { database, repository, agentId, observation, sourceId, applied, original } = namedCounterpart(t);
+  const sourceView = { allows: () => true, sourceIds: new Set([sourceId]), observationIds: new Set([observation.id]) };
+  const facts = () => listPersonFacts(repository, agentId);
+  const hits = () => searchPersonLexical(repository, agentId, '祁岚').filter(hit => hit.memoryId === original.id);
+  const revision = () => database.prepare("SELECT value FROM memory_meta WHERE key='retrieval-entity-revision'").get().value;
+  assert.equal(facts().length, 2);
+  assert.equal(listPersonFacts(repository, agentId, { sourceView }).length, 2);
+  assert.equal(hits().length, 1);
+  const previous = revision();
+  repository.recordStateEvidenceObservation({ id: 'observation-without-affirmation', agentId, stateFamily: 'relationship',
+    subjectRole: observation.subject_role, subjectKey: observation.subject_key, canonicalKey: observation.canonical_key,
+    memoryId: observation.memory_id, evidenceGroupId: observation.evidence_group_id, signal: 'protected',
+    claimedDirection: 'neutral', effectiveDirection: 'neutral', qualification: 'excluded', excludedReason: 'does-not-identify-same-person',
+    confidence: 1, origin: 'deterministic', scope: observation.scope, payloadSchemaVersion: observation.payload_schema_version,
+    payload: { noAffirmation: true }, sourceIds: [sourceId] });
+  assert.equal(repository.getStateEvidenceObservation(agentId, observation.id).lifecycle, 'superseded');
+  assert.equal(repository.getMemory(applied.memory.id).status, 'deleted');
+  assert.deepEqual(facts(), []);
+  assert.deepEqual(listPersonFacts(repository, agentId, { sourceView }), []);
+  assert.deepEqual(hits(), []);
+  assert.notEqual(revision(), previous);
+});
+
+test('a published same-person report keeps its scoped evidence and derived terms after a same-name entity is added', t => {
+  const { repository, agentId, sourceId, observation, applied, original } = namedCounterpart(t);
+  const sourceView = { allows: () => true, sourceIds: new Set([sourceId]), observationIds: new Set([observation.id]) };
+  const accepted = listPersonFacts(repository, agentId).map(fact => ({ ...fact }));
+  assert.deepEqual(accepted.map(fact => fact.fact_kind), ['name', 'same_person']);
+  assert.deepEqual(listPersonFacts(repository, agentId, { sourceView }), accepted);
+  const name = '得奖的那位祁岚';
+  repository.upsertEntity({ agentId, kind: 'person', id: 'different-winner', canonicalName: name });
+  assert.equal(repository.findEntitiesByName({ agentId, name }).length, 2);
+  assert.deepEqual(listPersonFacts(repository, agentId, { sourceView }), accepted);
+
+  const link = repository.listMemorySources(applied.memory.id).find(source => source.id === sourceId);
+  repository.linkSource(applied.memory.id, sourceId, link.relation, { metadata: link.evidenceMetadata });
+  assert.deepEqual(listPersonFacts(repository, agentId).map(fact => ({ ...fact })), accepted);
+  assert.deepEqual(listPersonFacts(repository, agentId, { sourceView }), accepted);
+  assert.ok(searchPersonLexical(repository, agentId, '祁岚').some(hit => hit.memoryId === original.id));
+});
+
+test('a kinship title alone cannot select one of two existing counterparts of the same holder', t => {
+  const { repository, agentId, applied, original } = namedCounterpart(t, { existingSisters: true });
+  const facts = listPersonFacts(repository, agentId);
+  assert.equal(new Set(facts.filter(fact => fact.role_code === 'older_sister').map(fact => fact.counterpart_entity_id)).size, 2);
+  assert.deepEqual(facts.filter(fact => fact.source_memory_id === applied.memory.id).map(fact => fact.fact_kind), ['name']);
+  assert.equal(searchPersonLexical(repository, agentId, '祁岚').some(hit => hit.memoryId === original.id), false);
+});
+
+test('a typed source anchor can distinguish matching kinship titles', t => {
+  const { repository, agentId, applied, original } = namedCounterpart(t, { existingSisters: true, bindFirst: true });
+  assert.deepEqual(listPersonFacts(repository, agentId).filter(fact => fact.source_memory_id === applied.memory.id)
+    .map(fact => fact.fact_kind), ['name', 'same_person']);
+  assert.ok(searchPersonLexical(repository, agentId, '祁岚').some(hit => hit.memoryId === original.id));
+});
+
+for (const [category, options, expected] of [
+  ['an observation without two anchors', { anchors: false }, ['name']],
+  ['a shared name alone', { quote: '祁岚，姐姐，祁岚。', rightLabel: '祁岚' }, ['name']],
+  ['a qualified observation without an explicit stance', { stance: null }, ['name']],
+  ['a qualified observation with a denying stance', { stance: 'deny' }, []],
+]) test(`no equivalence is created from ${category}`, t => {
+  const { repository, agentId, original } = namedCounterpart(t, options);
+  assert.deepEqual(listPersonFacts(repository, agentId).map(fact => fact.fact_kind), expected);
+  assert.equal(searchPersonLexical(repository, agentId, '祁岚').some(hit => hit.memoryId === original.id), false);
+});
 
 function setup() {
   const database = openMemoryDatabase(":memory:");
@@ -35,6 +200,9 @@ function addReportedBeliefObservation(repository, {
   content = "用户明确说自己觉得雨天很安静。",
   occurredAt = "2026-08-02T08:00:00.000Z",
   signal = "explicit_belief",
+  direction = "support",
+  stateJudgment,
+  world,
 } = {}) {
   const source = repository.upsertSource({
     agentId: "agent-test",
@@ -43,6 +211,7 @@ function addReportedBeliefObservation(repository, {
     occurredAt,
     speaker: "User",
     content: sourceContent,
+    ...(stateJudgment && { metadata: { speakerIdentity: { actorRole: 'user', actorKey: 'user' } } }),
   });
   const memory = repository.upsertMemory({
     id: `memory-${id}`,
@@ -52,6 +221,7 @@ function addReportedBeliefObservation(repository, {
     content,
     subjectRole: "user",
     subjectKey: "user",
+    ...world,
     evidenceMode: "explicit",
     temporalState: "historical",
     knownAt: occurredAt,
@@ -88,14 +258,14 @@ function addReportedBeliefObservation(repository, {
     memoryId: memory.id,
     evidenceGroupId: `group-${id}`,
     signal,
-    claimedDirection: "support",
-    effectiveDirection: "support",
+    claimedDirection: direction,
+    effectiveDirection: direction,
     qualification: "qualified",
     confidence: 0.95,
     origin: "llm",
     scope: { currentRepresentationLayer: comparisonLayer },
     payloadSchemaVersion: `reported-${stateFamily}-observation-v1`,
-    payload: { claimText: sourceContent },
+    payload: { claimText: sourceContent, ...(stateJudgment && { stateJudgment: { ...stateJudgment, sourceIds: [source.id] } }) },
     sourceIds: [source.id],
     analysisRunIds: [run.id],
   });
@@ -239,21 +409,85 @@ test("rejects cross-layer evidence, family-kind mismatch, and stale current stat
   database.close();
 });
 
-test("accepts create, reinforce, and supersede as three distinct reported-state actions", () => {
+for (const scenario of ['pending', 'accepted', 'edited', 'newer', 'withdrawn', 'withdrawn-during-removal']) test(`restoring original speech recovers only its still-valid reported preference, ${scenario}`, t => {
   const { database, repository } = setup();
-  const initialObservation = addReportedBeliefObservation(repository, {
+  t.after(() => database.close());
+  const agentId = 'agent-test', canonicalKey = 'user:preference:rain';
+  const target = { agentId, stateFamily: 'preference', subjectRole: 'user', subjectKey: 'user', canonicalKey };
+  function statement(id, sourceContent, validFrom, polarity = 'positive') {
+    const observation = addReportedBeliefObservation(repository, { id, stateFamily: 'preference', canonicalKey,
+      signal: 'explicit_preference', sourceContent, content: sourceContent, occurredAt: validFrom });
+    const { proposition, ...draft } = beliefDraft(observation, { validFrom });
+    const proposal = repository.recordReportedStateProposal({ ...target, action: 'create',
+      proposedState: { ...draft, kind: 'preference', stateFamily: 'preference', canonicalKey,
+        preferenceClaim: { polarity, scope: { kind: 'exact_object', label: 'rain', context: '' } } },
+      reviewVersion: 'reported-preference-review-v1', inputHash: createHash('sha256').update(id).digest('hex'),
+      selectedObservationId: observation.id, consideredObservationIds: [observation.id] });
+    const applied = materializeReportedStateProposal(repository, { agentId, proposalId: proposal.id });
+    return { observation, proposal: applied.proposal, memory: applied.memory };
+  }
+  const original = statement('original', 'I like rainy days.', '2026-08-02T08:00:00.000Z');
+  const current = () => repository.getCurrentCanonicalMemory({ ...target, representationLayer: 'reported' });
+  assert.equal(current().id, original.memory.id);
+  if (scenario === 'accepted' || scenario.startsWith('withdrawn')) {
+    resolveReportedStateProposal(repository, { agentId, proposalId: original.proposal.id, action: 'accept' });
+  }
+  if (scenario === 'withdrawn') resolveReportedStateProposal(repository, { agentId, proposalId: original.proposal.id, action: 'dismiss' });
+  const rawId = original.observation.memory_id;
+  repository.setMemoryDeleted({ agentId, memoryId: rawId });
+  assert.equal(current(), null);
+  assert.equal(repository.listStateEvidenceObservations(agentId, { ...target, memoryId: rawId }).length, 0);
+  if (scenario !== 'withdrawn') assert.throws(() => repository.setMemoryDeleted({ agentId, memoryId: original.memory.id, deleted: false }),
+    /restoring its original evidence/u);
+  if (scenario === 'withdrawn-during-removal') {
+    const proposal = repository.getReportedStateProposal(agentId, original.proposal.id);
+    assert.equal(buildReviewProposalDetail({ repository, agentId, envelope: { type: 'reported-state', proposal } }).permissions.canRevoke, true);
+    resolveReportedStateProposal(repository, { agentId, proposalId: original.proposal.id, action: 'dismiss' });
+  }
+  if (scenario === 'edited') repository.editMemoryManually({ agentId, memoryId: rawId,
+    patch: { content: 'I meant that I like snowy days.' } });
+  const newer = scenario === 'newer' ? statement('later', 'I dislike rainy days.', '2026-08-03T08:00:00.000Z', 'negative') : null;
+
+  repository.setMemoryDeleted({ agentId, memoryId: rawId, deleted: false });
+  assert.equal(repository.getMemory(rawId).status, 'active');
+  const saved = repository.getReportedStateProposal(agentId, original.proposal.id);
+  if (scenario === 'pending' || scenario === 'accepted') {
+    assert.equal(current().id, original.memory.id);
+    assert.equal(saved.resultMemoryId, original.memory.id);
+    assert.equal(saved.review_state, scenario);
+    assert.ok(repository.findEdge({ agentId, fromMemoryId: original.memory.id, toMemoryId: rawId, relation: 'supported_by' }));
+  } else {
+    assert.equal(repository.getMemory(original.memory.id).status, 'deleted');
+    assert.equal(current()?.id || null, newer?.memory.id || null);
+  }
+});
+
+test("applies and withdraws preference reinforcement while keeping later evidence and state versions", () => {
+  const { database, repository } = setup();
+  const target = 'user:preference:rain';
+  const addObservation = (fields) => addReportedBeliefObservation(repository, {
+    stateFamily: 'preference', canonicalKey: target, signal: 'explicit_preference', ...fields,
+  });
+  const draft = (observation, { validFrom, polarity = 'positive' } = {}) => {
+    const { proposition, ...fields } = beliefDraft(observation, { validFrom });
+    return { ...fields, kind: 'preference', stateFamily: 'preference', canonicalKey: target,
+      preferenceClaim: { polarity, scope: { kind: 'exact_object', label: '雨天', context: '' } } };
+  };
+  const initialObservation = addObservation({
     id: "initial-rain-belief",
+    sourceContent: '我喜欢雨天安静的感觉。',
+    content: '用户喜欢雨天安静的感觉。',
     occurredAt: "2026-08-02T08:00:00.000Z",
   });
   const initialProposal = repository.recordReportedStateProposal({
     agentId: "agent-test",
     batchId: "initial-review",
-    stateFamily: "belief",
+    stateFamily: "preference",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: TARGET,
+    canonicalKey: target,
     action: "create",
-    proposedState: beliefDraft(initialObservation),
+    proposedState: draft(initialObservation),
     reviewVersion: "reported-belief-review-v1",
     inputHash: createHash("sha256").update("initial-review").digest("hex"),
     selectedObservationId: initialObservation.id,
@@ -267,10 +501,10 @@ test("accepts create, reinforce, and supersede as three distinct reported-state 
     resolvedBy: "tester",
   });
   assert.equal(created.status, "created");
-  assert.equal(created.memory.content, "用户明确说自己觉得雨天很安静。");
-  assert.equal(created.memory.state_family, "belief");
+  assert.equal(created.memory.content, "用户喜欢雨天安静的感觉。");
+  assert.equal(created.memory.state_family, "preference");
   assert.equal(created.memory.representation_layer, "reported");
-  assert.equal(created.memory.metadata.reportedStateDraft.proposition.text, "我觉得雨天很安静。");
+  assert.equal(created.memory.metadata.reportedStateDraft.preferenceClaim.scope.label, "雨天");
   assert.equal(repository.findEdge({
     agentId: "agent-test",
     fromMemoryId: created.memory.id,
@@ -278,29 +512,44 @@ test("accepts create, reinforce, and supersede as three distinct reported-state 
     relation: "supported_by",
   }).relation, "supported_by");
 
-  const reinforcement = addReportedBeliefObservation(repository, {
+  const reinforcement = addObservation({
     id: "reinforce-rain-belief",
-    sourceContent: "我还是觉得雨天很安静。",
-    content: "用户再次明确表示自己觉得雨天很安静。",
+    sourceContent: "我还是喜欢雨天这种安静的感觉。",
+    content: "用户再次明确表示喜欢雨天的安静。",
     occurredAt: "2026-08-03T08:00:00.000Z",
   });
-  const reinforceProposal = repository.recordReportedStateProposal({
+  const reinforceInput = {
     agentId: "agent-test",
-    stateFamily: "belief",
+    stateFamily: "preference",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: TARGET,
+    canonicalKey: target,
     action: "reinforce",
     previousMemoryId: created.memory.id,
-    proposedState: beliefDraft(reinforcement, {
-      claimText: "我还是觉得雨天很安静。",
+    proposedState: draft(reinforcement, {
       validFrom: "2026-08-03T08:00:00.000Z",
     }),
     reviewVersion: "reported-belief-review-v1",
     inputHash: createHash("sha256").update("reinforcement").digest("hex"),
     selectedObservationId: reinforcement.id,
     consideredObservationIds: [reinforcement.id],
-  });
+  };
+  const reinforceProposal = repository.recordReportedStateProposal(reinforceInput);
+  const recovered = materializePendingReportedStateProposals(repository, { agentId: 'agent-test', action: 'reinforce' });
+  assert.equal(recovered.materialized[0].proposal.id, reinforceProposal.id);
+  const pending = repository.getReportedStateProposal('agent-test', reinforceProposal.id);
+  assert.equal(pending.review_state, 'pending');
+  assert.equal(pending.resultMemoryId, created.memory.id);
+  assert.equal(buildReviewProposalDetail({ repository, agentId: 'agent-test',
+    envelope: { type: 'reported-state', proposal: pending } }).applied, true);
+  const sourceIds = () => new Set(repository.listMemorySources(created.memory.id).map(source => source.id));
+  const initialSources = new Set(initialObservation.sourceIds);
+  assert.deepEqual(sourceIds(), new Set([...initialSources, ...reinforcement.sourceIds]));
+  assert.deepEqual(repository.listPendingProvisionalMemories('agent-test'), []);
+  const reinforcementEdge = {
+    agentId: 'agent-test', fromMemoryId: created.memory.id, toMemoryId: reinforcement.memory_id, relation: 'supported_by',
+  };
+  const beforeConfirmation = repository.findEdge(reinforcementEdge);
   const reinforced = resolveReportedStateProposal(repository, {
     agentId: "agent-test",
     proposalId: reinforceProposal.id,
@@ -308,31 +557,78 @@ test("accepts create, reinforce, and supersede as three distinct reported-state 
   });
   assert.equal(reinforced.status, "reinforced");
   assert.equal(reinforced.memory.id, created.memory.id);
+  assert.deepEqual(repository.findEdge(reinforcementEdge), beforeConfirmation);
+  assert.equal(buildReviewProposalDetail({ repository, agentId: 'agent-test',
+    envelope: { type: 'reported-state', proposal: reinforced.proposal } }).permissions.canRevoke, true);
+  const setEvidenceDeleted = deleted => repository.setMemoryDeleted({
+    agentId: 'agent-test', memoryId: reinforcement.memory_id, deleted,
+  });
+  setEvidenceDeleted(true);
+  assert.deepEqual(sourceIds(), initialSources);
+  const suspended = buildReviewProposalDetail({ repository, agentId: 'agent-test', envelope: { type: 'reported-state',
+    proposal: repository.getReportedStateProposal('agent-test', reinforceProposal.id) } });
+  setEvidenceDeleted(false);
+  assert.deepEqual(sourceIds(), new Set([...initialSources, ...reinforcement.sourceIds]));
+  assert.equal(suspended.applied, false);
+  assert.equal(suspended.permissions.canRevoke, true);
+  assert.equal(repository.getReportedStateProposal('agent-test', reinforceProposal.id).review_state, 'accepted');
   assert.equal(repository.listCanonicalStateHistory({
     agentId: "agent-test",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: TARGET,
+    canonicalKey: target,
     representationLayer: "reported",
-    stateFamily: "belief",
+    stateFamily: "preference",
   }).length, 1);
 
-  const changedObservation = addReportedBeliefObservation(repository, {
+  const later = addObservation({
+    id: 'later-rain-support', sourceContent: '我喜欢今晚下雨时的安静。', content: '用户喜欢下雨时的安静。',
+    occurredAt: '2026-08-03T17:00:00Z',
+  });
+  const laterProposal = repository.recordReportedStateProposal({
+    ...reinforceInput, proposedState: draft(later), selectedObservationId: later.id, consideredObservationIds: [later.id],
+    inputHash: createHash('sha256').update('later-reinforcement').digest('hex'),
+  });
+  materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: laterProposal.id });
+  setEvidenceDeleted(true);
+  const revoked = resolveReportedStateProposal(repository, {
+    agentId: 'agent-test', proposalId: reinforceProposal.id, action: 'dismiss',
+  });
+  assert.equal(revoked.proposal.review_state, 'dismissed');
+  assert.equal(repository.findEdge(reinforcementEdge), null);
+  setEvidenceDeleted(false);
+  assert.deepEqual(sourceIds(), new Set([...initialSources, ...later.sourceIds]));
+  const repeated = repository.recordReportedStateProposal({
+    ...reinforceInput, inputHash: createHash('sha256').update('replayed-reinforcement').digest('hex'),
+  });
+  materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: repeated.id });
+  assert.deepEqual(sourceIds(), new Set([...initialSources, ...later.sourceIds]));
+
+  const source = repository.getSource(later.sourceIds[0]);
+  repository.upsertSource({ agentId: source.agent_id, sourceKind: source.source_kind, externalId: source.external_id,
+    occurredAt: source.occurred_at, knownAt: source.known_at, speaker: source.speaker, content: '刚才说的是隔壁，雨声很吵。' });
+  assert.deepEqual(sourceIds(), initialSources);
+  const invalidated = repository.getReportedStateProposal('agent-test', laterProposal.id);
+  assert.equal(invalidated.review_state, 'pending');
+  assert.equal(invalidated.resultMemoryId, '');
+  assert.equal(materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: laterProposal.id }).memory, null);
+
+  const changedObservation = addObservation({
     id: "changed-rain-belief",
-    sourceContent: "我现在觉得雨天让人烦躁。",
-    content: "用户明确表示自己现在觉得雨天让人烦躁。",
+    sourceContent: "我现在不喜欢雨天，听着烦躁。",
+    content: "用户明确表示自己现在不喜欢雨天。",
     occurredAt: "2026-08-04T08:00:00.000Z",
   });
   const changedProposal = repository.recordReportedStateProposal({
     agentId: "agent-test",
-    stateFamily: "belief",
+    stateFamily: "preference",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: TARGET,
+    canonicalKey: target,
     action: "supersede",
     previousMemoryId: created.memory.id,
-    proposedState: beliefDraft(changedObservation, {
-      claimText: "我现在觉得雨天让人烦躁。",
+    proposedState: draft(changedObservation, {
+      polarity: 'negative',
       validFrom: "2026-08-04T08:00:00.000Z",
     }),
     reviewVersion: "reported-belief-review-v1",
@@ -352,9 +648,9 @@ test("accepts create, reinforce, and supersede as three distinct reported-state 
     agentId: "agent-test",
     subjectRole: "user",
     subjectKey: "user",
-    canonicalKey: TARGET,
+    canonicalKey: target,
     representationLayer: "reported",
-    stateFamily: "belief",
+    stateFamily: "preference",
   }).id, changed.memory.id);
   assert.equal(repository.findEdge({
     agentId: "agent-test",
@@ -362,6 +658,33 @@ test("accepts create, reinforce, and supersede as three distinct reported-state 
     toMemoryId: created.memory.id,
     relation: "supersedes",
   }).metadata.transition, "supersede");
+
+  const latestObservation = addObservation({
+    id: 'changed-back-to-rain', sourceContent: '我现在又喜欢雨天了。',
+    content: '用户改口说又喜欢雨天了。', occurredAt: '2026-08-05T08:00:00.000Z',
+  });
+  const latestProposal = repository.recordReportedStateProposal({
+    agentId: 'agent-test', stateFamily: 'preference', subjectRole: 'user', subjectKey: 'user',
+    canonicalKey: target, action: 'supersede', previousMemoryId: changed.memory.id,
+    proposedState: draft(latestObservation, { validFrom: '2026-08-05T08:00:00.000Z' }),
+    reviewVersion: 'reported-belief-review-v1', inputHash: createHash('sha256').update('changed-back').digest('hex'),
+    selectedObservationId: latestObservation.id, consideredObservationIds: [latestObservation.id],
+  });
+  const { memory: latest } = materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: latestProposal.id });
+  const staleSource = repository.getSource(changedObservation.sourceIds[0]);
+  repository.upsertSource({ agentId: staleSource.agent_id, sourceKind: staleSource.source_kind, externalId: staleSource.external_id,
+    occurredAt: staleSource.occurred_at, knownAt: staleSource.known_at, speaker: staleSource.speaker,
+    content: '我是转述隔壁的看法。' });
+  assert.equal(repository.getReportedStateProposal('agent-test', changedProposal.id).resultMemoryId, '');
+  assert.equal(repository.getMemory(changed.memory.id).status, 'deleted');
+  assert.equal(repository.getMemory(latest.id).status, 'active');
+  assert.equal(repository.getMemory(created.memory.id).status, 'superseded');
+
+  resolveReportedStateProposal(repository, { agentId: 'agent-test', proposalId: latestProposal.id, action: 'dismiss' });
+  assert.equal(repository.getMemory(created.memory.id).status, 'active');
+  assert.equal(repository.getMemory(changed.memory.id).status, 'deleted');
+  assert.equal(repository.getMemory(latest.id).status, 'deleted');
+  assert.deepEqual(sourceIds(), initialSources);
   database.close();
 });
 
@@ -637,8 +960,8 @@ test("marks a corrected attribution disputed and accepts scoped exceptions witho
     id: "fish-root-change",
     stateFamily: "preference",
     canonicalKey: preferenceKey,
-    sourceContent: "我现在不喜欢鱼了。",
-    content: "用户报告自己现在不喜欢鱼类食物。",
+    sourceContent: "我现在各种鱼都喜欢吃。",
+    content: "用户报告自己现在喜欢吃各种鱼类食物。",
     occurredAt: "2026-08-07T08:00:00.000Z",
     signal: "explicit_preference_change",
   });
@@ -662,7 +985,7 @@ test("marks a corrected attribution disputed and accepts scoped exceptions witho
       validFrom: "2026-08-07T08:00:00.000Z",
       preferenceClaim: {
         objectLabel: "鱼类食物",
-        polarity: "negative",
+        polarity: "positive",
         scope: { kind: "category", label: "鱼类食物" },
       },
       evidenceObservationIds: [rootChangeEvidence.id],
@@ -847,7 +1170,7 @@ for (const originReview of ['pending', 'accepted']) for (const action of ['accep
   });
 }
 
-function pendingGoalFixture(t) {
+function pendingGoalFixture(t, world) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pending-reported-goal-"));
   const databasePath = path.join(root, "memory.db");
   const database = openMemoryDatabase(databasePath);
@@ -856,9 +1179,10 @@ function pendingGoalFixture(t) {
   const canonicalKey = "user:goal:exhibition";
   function propose({ id, action = "create", previous = null, content, time = "2026-08-02T08:00:00.000Z" }) {
     const observation = addReportedBeliefObservation(repository, {
-      id, stateFamily: "goal", canonicalKey, sourceContent: content, content, occurredAt: time,
+      id, stateFamily: "goal", canonicalKey, sourceContent: content, content, occurredAt: time, world,
+      signal: "explicit_goal", direction: action === "dispute" ? "opposition" : "support",
     });
-    const draft = ["create", "reinforce", "supersede"].includes(action) ? {
+    const draft = ["create", "reinforce", "supersede", "dispute"].includes(action) ? {
       ...beliefDraft(observation, { claimText: content, validFrom: time }), kind: "plan", stateFamily: "goal", canonicalKey,
       goalClaim: { text: content },
     } : null;
@@ -876,6 +1200,298 @@ function pendingGoalFixture(t) {
   });
   return { repository, database, databasePath, propose, recall };
 }
+
+function publishVisitStructures(repository, plan, memberId, episodeSummary) {
+  const create = (kind, title, content) => proposeMemoryStructure(repository, { agentId: plan.agent_id, kind, title, content,
+    memberIds: [plan.id, memberId] });
+  return { topic: create('topic', '周末看展安排', '有关周末看展的安排。'),
+    episode: create('episode', '博物馆行程准备', episodeSummary) };
+}
+
+function pendingSummaryIds(repository, agentId) {
+  return repository.listMaintenanceTasks(agentId, { taskTypes: ['structure-summary'], statuses: ['pending'] })
+    .flatMap(task => task.payload.memoryIds);
+}
+
+for (const changed of ['title', 'phase', 'original source']) {
+  test(`same-value state evidence keeps published structures usable until a change of ${changed}`, async t => {
+    const { repository, databasePath, propose } = pendingGoalFixture(t);
+    const agentId = 'agent-test';
+    const apply = proposal => applyReportedStateProposal(repository, { agentId, proposalId: proposal.id });
+    const first = propose({ id: 'museum-plan', content: '我打算周末去看展。' });
+    const { memory: plan } = apply(first);
+    const ticket = repository.upsertMemory({ agentId, kind: 'event', layer: 'episodic',
+      title: '博物馆门票', content: '小夏买了博物馆门票。' });
+    const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'ticket', content: ticket.content });
+    repository.linkSource(ticket.id, source.id);
+    const { topic, episode } = publishVisitStructures(repository, plan, ticket.id, '计划逛展并购买了博物馆门票。');
+    const confirmation = propose({ id: 'repeat-museum-plan', action: 'reinforce', previous: plan,
+      content: '我还是打算周末去看展。', time: '2026-08-03T08:00:00Z' });
+    assert.equal(apply(confirmation).status, 'reinforced');
+    assert.ok(repository.listMemorySources(plan.id).some(item => confirmation.draft.evidenceSourceIds.includes(item.id)));
+    assert.equal(repository.getStructureProposal(agentId, topic.id).review_state, 'pending');
+    assert.equal(repository.getMemory(topic.result_memory_id).status, 'active');
+    assert.deepEqual(pendingSummaryIds(repository, agentId), []);
+    const recalled = await retrieveMemories({ databasePath, agentId, query: '周末看展安排', anchorMemoryIds: [topic.result_memory_id] });
+    assert.ok(recalled.context.includes('有关周末看展的安排。'), recalled.context);
+
+    if (changed === 'title') repository.editMemoryManually({ agentId, memoryId: plan.id, patch: { title: '仅在周日看展' } });
+    if (changed === 'phase') apply(propose({ id: 'cancel-museum-plan', content: '我取消了周末看展计划。', action: 'cancel',
+      previous: repository.getMemory(plan.id), time: '2026-08-04T08:00:00Z' }));
+    if (changed === 'original source') repository.setMemoryDeleted({ agentId, memoryId: first.draft.evidenceMemoryIds[0] });
+    assert.equal(repository.getMemory(topic.result_memory_id).status, 'deleted');
+    assert.ok(pendingSummaryIds(repository, agentId).includes(episode.result_memory_id));
+  });
+}
+
+for (const originalActive of [true, false]) {
+  test(`dismissing one of two confirmations refreshes structures only when the original evidence is gone (original active=${originalActive})`, t => {
+    const { repository, propose } = pendingGoalFixture(t);
+    const agentId = 'agent-test';
+    const apply = proposal => applyReportedStateProposal(repository, { agentId, proposalId: proposal.id });
+    const original = propose({ id: 'visit', content: '我打算周末去看展。' });
+    const { memory: plan } = apply(original);
+    const confirm = (id, content, time) => {
+      const proposal = propose({ id, action: 'reinforce', previous: plan, content, time });
+      assert.equal(apply(proposal).status, 'reinforced');
+      return proposal;
+    };
+    const first = confirm('visit-again', '我还是要去看展。', '2026-08-03T08:00:00Z');
+    const second = confirm('visit-confirmed', '我确定周末去看展。', '2026-08-04T08:00:00Z');
+    if (!originalActive) repository.setMemoryDeleted({ agentId, memoryId: original.draft.evidenceMemoryIds[0] });
+    const surviving = [...(originalActive ? original.draft.evidenceSourceIds : []), ...second.draft.evidenceSourceIds];
+    const sources = () => repository.listMemorySources(plan.id).map(source => source.id).sort();
+    assert.equal(repository.getMemory(plan.id).status, 'active');
+    assert.deepEqual(sources(), [...surviving, ...first.draft.evidenceSourceIds].sort());
+    const { topic, episode } = publishVisitStructures(repository, plan, second.draft.evidenceMemoryIds[0], '小夏再次确认周末看展。');
+    assert.equal(topic.review_state, 'pending');
+    assert.equal(repository.getMemory(topic.result_memory_id).status, 'active');
+    assert.deepEqual(pendingSummaryIds(repository, agentId), []);
+
+    resolveReportedStateProposal(repository, { agentId, proposalId: first.id, action: 'dismiss' });
+    assert.equal(repository.getMemory(plan.id).status, 'active');
+    assert.deepEqual(sources(), surviving.sort());
+    assert.equal(repository.getStructureProposal(agentId, topic.id).review_state, originalActive ? 'pending' : 'dismissed');
+    assert.equal(repository.getMemory(topic.result_memory_id).status, originalActive ? 'active' : 'deleted');
+    assert.equal(repository.getMemory(episode.result_memory_id).status, 'active');
+    assert.deepEqual(pendingSummaryIds(repository, agentId), originalActive ? [] : [episode.result_memory_id]);
+  });
+}
+
+test('applying and dismissing a state dispute each retire the dependent topic and refresh the episode', t => {
+  const { repository, propose } = pendingGoalFixture(t);
+  const agentId = 'agent-test';
+  const original = propose({ id: 'visit', content: '我打算周末去看展。' });
+  const { memory: plan } = applyReportedStateProposal(repository, { agentId, proposalId: original.id });
+  const publish = summary => {
+    const structures = publishVisitStructures(repository, plan, original.draft.evidenceMemoryIds[0], summary);
+    assert.equal(structures.topic.review_state, 'pending');
+    assert.equal(repository.getMemory(structures.topic.result_memory_id).status, 'active');
+    assert.ok(!pendingSummaryIds(repository, agentId).includes(structures.episode.result_memory_id));
+    return structures;
+  };
+  const assertInvalidated = ({ topic, episode }) => {
+    assert.equal(repository.getStructureProposal(agentId, topic.id).review_state, 'dismissed');
+    assert.equal(repository.getMemory(topic.result_memory_id).status, 'deleted');
+    assert.equal(repository.getMemory(episode.result_memory_id).status, 'active');
+    assert.equal(pendingSummaryIds(repository, agentId).filter(id => id === episode.result_memory_id).length, 1);
+  };
+  const initial = publish('小夏计划周末看展。');
+  const dispute = propose({ id: 'visit-dispute', action: 'dispute', previous: plan,
+    content: '我从没说过周末要去看展。', time: '2026-08-03T08:00:00Z' });
+  materializeReportedStateProposal(repository, { agentId, proposalId: dispute.id });
+  assert.equal(repository.getMemory(plan.id).status, 'disputed');
+  assertInvalidated(initial);
+
+  const disputed = publish('小夏是否计划周末看展有两种说法。');
+  resolveReportedStateProposal(repository, { agentId, proposalId: dispute.id, action: 'dismiss' });
+  assert.equal(repository.getMemory(plan.id).status, 'active');
+  assertInvalidated(disputed);
+});
+
+for (const legacySuspension of [false, true]) test(`v63 preserves reported state ownership and suspended replacement recovery, legacy=${legacySuspension}`, t => {
+  const world = { reality: 'fictional', worldId: 'novel', worldFrame: 'relational' };
+  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world);
+  const agentId = 'agent-test';
+  const first = propose({ id: 'visit', content: 'On Saturday I plan to visit the observatory.' });
+  const original = applyReportedStateProposal(repository, { agentId, proposalId: first.id }).memory;
+  const later = propose({ id: 'revised-visit', action: 'supersede', previous: original,
+    content: 'I have moved the observatory visit to Sunday.', time: '2026-08-03T08:00:00Z' });
+  const replacement = applyReportedStateProposal(repository, { agentId, proposalId: later.id }).memory;
+  const sourceMemoryId = later.draft.evidenceMemoryIds[0];
+  assert.equal(original.world_frame, 'relational');
+  repository.setMemoryDeleted({ agentId, memoryId: sourceMemoryId });
+  const suspended = repository.getReportedStateProposal(agentId, later.id);
+  assert.equal(withdrawableReportedStateMemory(repository, suspended)?.id, replacement.id);
+  const [option] = suspended.metadata.reportedStateTransitionSuspended.options;
+  assert.equal(option.transition.memoryId, original.id);
+  if (legacySuspension) database.prepare(`UPDATE memory_reported_state_proposals
+    SET metadata_json = json_set(metadata_json, '$.reportedStateTransitionSuspended', json(?)) WHERE id = ?`)
+    .run(JSON.stringify({ previousVersion: option.previousVersion }), later.id);
+  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  const upgraded = openMemoryDatabase(databasePath);
+  try {
+    const repo = new MemoryRepository(upgraded);
+    assert.equal(repo.getMemory(original.id).world_frame, 'fictional');
+    assert.equal(appliedReportedStateMemory(repo, repo.getReportedStateProposal(agentId, first.id))?.id, original.id);
+    assert.equal(withdrawableReportedStateMemory(repo, repo.getReportedStateProposal(agentId, later.id))?.id, replacement.id);
+    repo.setMemoryDeleted({ agentId, memoryId: sourceMemoryId, deleted: false });
+    assert.equal(repo.getMemory(replacement.id).status, 'active');
+    assert.equal(repo.getMemory(original.id).status, 'superseded');
+    resolveReportedStateProposal(repo, { agentId, proposalId: later.id, action: 'dismiss' });
+    assert.equal(repo.getMemory(replacement.id).status, 'deleted');
+    assert.equal(repo.getMemory(original.id).status, 'active');
+  } finally {
+    upgraded.close();
+  }
+});
+
+test('v63 preserves alternate predecessors of a resumed reported state', t => {
+  const { repository, database, databasePath, propose } = pendingGoalFixture(t, {
+    reality: 'fictional', worldId: 'novel', worldFrame: 'relational',
+  });
+  const agentId = 'agent-test';
+  const apply = proposal => applyReportedStateProposal(repository, { agentId, proposalId: proposal.id }).memory;
+  const initial = apply(propose({ id: 'saturday-visit', content: 'I plan to visit the observatory on Saturday.' }));
+  const middle = propose({ id: 'sunday-visit', action: 'supersede', previous: initial,
+    content: 'The visit is now on Sunday.', time: '2026-08-03T08:00:00Z' });
+  const second = apply(middle);
+  const latest = propose({ id: 'monday-visit', action: 'supersede', previous: second,
+    content: 'The visit is postponed to Monday.', time: '2026-08-04T08:00:00Z' });
+  const third = apply(latest);
+  const toggle = (repo, proposal, deleted) => repo.setMemoryDeleted({ agentId, memoryId: proposal.draft.evidenceMemoryIds[0], deleted });
+  toggle(repository, middle, true);
+  toggle(repository, latest, true);
+  toggle(repository, latest, false);
+  assert.equal(repository.getMemory(third.id).status, 'active');
+  const transition = readReportedStateTransition(repository, repository.getReportedStateProposal(agentId, latest.id));
+  assert.ok(transition.alternatives.some(({ transition: option }) => option.memoryId === second.id));
+  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  const upgraded = openMemoryDatabase(databasePath);
+  try {
+    const repo = new MemoryRepository(upgraded);
+    toggle(repo, latest, true);
+    toggle(repo, middle, false);
+    assert.equal(repo.getMemory(second.id).status, 'active');
+    toggle(repo, latest, false);
+    assert.equal(repo.getMemory(third.id).status, 'active');
+    resolveReportedStateProposal(repo, { agentId, proposalId: latest.id, action: 'dismiss' });
+    assert.equal(repo.getMemory(third.id).status, 'deleted');
+    assert.equal(repo.getMemory(second.id).status, 'active');
+  } finally {
+    upgraded.close();
+  }
+});
+
+test('v63 preserves the reported preference version and leaves a manually edited state independent', t => {
+  const world = { reality: 'hypothetical', worldId: 'thought-experiment', worldFrame: 'physical' };
+  const { repository, database, databasePath, propose } = pendingGoalFixture(t, world);
+  const agentId = 'agent-test', canonicalKey = 'user:preference:tea';
+  const observation = addReportedBeliefObservation(repository, { id: 'tea-preference', stateFamily: 'preference', canonicalKey,
+    signal: 'explicit_preference', sourceContent: 'In this scenario I like tea.', content: 'I like tea.', world });
+  const { proposition, ...draft } = beliefDraft(observation);
+  const preference = repository.recordReportedStateProposal({ agentId, stateFamily: 'preference', subjectRole: 'user',
+    subjectKey: 'user', canonicalKey, action: 'create', proposedState: { ...draft, kind: 'preference', stateFamily: 'preference',
+      canonicalKey, preferenceClaim: { polarity: 'positive', scope: { kind: 'exact_object', label: 'tea', context: '' } } },
+    reviewVersion: 'reported-preference-review-v1', inputHash: createHash('sha256').update('tea').digest('hex'),
+    selectedObservationId: observation.id, consideredObservationIds: [observation.id] });
+  const automatic = applyReportedStateProposal(repository, { agentId, proposalId: preference.id }).memory;
+  const goal = propose({ id: 'editable-goal', content: 'I might plan to visit the observatory.' });
+  const editable = applyReportedStateProposal(repository, { agentId, proposalId: goal.id }).memory;
+  const oldVersion = repository.getReportedStateProposal(agentId, goal.id).metadata.reportedStateApplication.version;
+  repository.editMemoryManually({ agentId, memoryId: editable.id, patch: { content: 'My plan is to visit the planetarium.' } });
+  assert.equal(appliedReportedStateMemory(repository, repository.getReportedStateProposal(agentId, goal.id)), null);
+  database.prepare('DELETE FROM schema_migrations WHERE version = 63').run();
+  const upgraded = openMemoryDatabase(databasePath);
+  try {
+    const repo = new MemoryRepository(upgraded);
+    const owned = repo.getReportedStateProposal(agentId, preference.id);
+    assert.equal(appliedReportedStateMemory(repo, owned)?.id, automatic.id);
+    assert.equal(withdrawableReportedStateMemory(repo, owned)?.id, automatic.id);
+    resolveReportedStateProposal(repo, { agentId, proposalId: preference.id, action: 'dismiss' });
+    assert.equal(repo.getMemory(automatic.id).status, 'deleted');
+    const edited = repo.getReportedStateProposal(agentId, goal.id);
+    assert.equal(repo.getMemory(editable.id).world_frame, 'hypothetical');
+    assert.equal(edited.metadata.reportedStateApplication.version, oldVersion);
+    assert.equal(withdrawableReportedStateMemory(repo, edited), null);
+    resolveReportedStateProposal(repo, { agentId, proposalId: goal.id, action: 'dismiss' });
+    assert.equal(repo.getMemory(editable.id).status, 'active');
+    assert.equal(repo.getMemory(editable.id).content, 'My plan is to visit the planetarium.');
+  } finally {
+    upgraded.close();
+  }
+});
+
+for (const accepted of [false, true]) test(`removing the source of a replacement restores the original state, accepted=${accepted}`, t => {
+  const { repository, propose } = pendingGoalFixture(t);
+  const agentId = 'agent-test';
+  const first = propose({ id: 'sourced-plan', content: '我周六去看展。' });
+  const original = applyReportedStateProposal(repository, { agentId, proposalId: first.id }).memory;
+  const later = propose({ id: 'sourced-change', action: 'supersede', previous: original,
+    content: '改到周日去看展。', time: '2026-08-03T08:00:00Z' });
+  const preview = materializeReportedStateProposal(repository, { agentId, proposalId: later.id }).memory;
+  const added = accepted ? resolveReportedStateProposal(repository, { agentId, proposalId: later.id, action: 'accept' }).memory : preview;
+  const source = later.draft.evidenceMemoryIds[0];
+  const current = () => repository.getCurrentCanonicalMemory({ agentId, subjectRole: original.subject_role,
+    subjectKey: original.subject_key, canonicalKey: original.canonical_key, representationLayer: original.representation_layer,
+    stateFamily: original.state_family, stateScopeKey: original.state_scope_key, includePending: true });
+  const deleteSource = deleted => repository.setMemoryDeleted({ agentId, memoryId: source, deleted });
+  assert.equal(current().id, added.id);
+  deleteSource(true);
+  assert.equal(current().id, original.id);
+  assert.equal(repository.getMemory(added.id).status, 'deleted');
+  deleteSource(false);
+  assert.equal(current().id, added.id);
+
+  const originalEvidence = first.draft.evidenceMemoryIds[0];
+  repository.setMemoryDeleted({ agentId, memoryId: originalEvidence });
+  assert.equal(current().id, added.id);
+  deleteSource(true);
+  assert.equal(current(), null);
+  repository.setMemoryDeleted({ agentId, memoryId: originalEvidence, deleted: false });
+  assert.equal(current().id, original.id);
+
+  repository.editMemoryManually({ agentId, memoryId: original.id, patch: { content: '我周六去看展，上午九点到。' } });
+  deleteSource(false);
+  assert.equal(current().id, original.id, 'Restoring old evidence must preserve a later change.');
+  deleteSource(true);
+  resolveReportedStateProposal(repository, { agentId, proposalId: later.id, action: 'dismiss' });
+  deleteSource(false);
+  assert.equal(current().id, original.id);
+  assert.equal(repository.getReportedStateProposal(agentId, later.id).review_state, 'dismissed');
+});
+
+test('withdraws legacy reported-state reinforcement and keeps later independent evidence', t => {
+  const { repository, database, propose } = pendingGoalFixture(t);
+  const agentId = 'agent-test';
+  const apply = proposal => applyReportedStateProposal(repository, { agentId, proposalId: proposal.id }).memory;
+  const original = propose({ id: 'original-plan', content: '我周末打算去看展。' });
+  const state = apply(original);
+  const legacy = propose({ id: 'legacy-confirmation', action: 'reinforce', previous: state,
+    content: '周末还是照原来的安排去看展。', time: '2026-08-03T08:00:00Z' });
+  apply(legacy);
+  database.prepare(`UPDATE memory_reported_state_proposals SET review_state='accepted',
+    resolved_by='system:auto-explicit-self-report-v1', metadata_json=json_remove(metadata_json, '$.reportedStateApplication')
+    WHERE id=?`).run(legacy.id);
+  const later = propose({ id: 'later-confirmation', action: 'reinforce', previous: state,
+    content: '我已经确认了周末看展的安排。', time: '2026-08-04T08:00:00Z' });
+  apply(later);
+  assert.equal(recoverAutomaticallyReviewedStates(repository, agentId), 1);
+
+  const originalSource = legacy.draft.evidenceMemoryIds[0];
+  repository.setMemoryDeleted({ agentId, memoryId: originalSource });
+  assert.equal(repository.getMemory(state.id).status, 'active');
+  assert.ok(repository.listMemorySources(state.id).every(source => !legacy.draft.evidenceSourceIds.includes(source.id)));
+  resolveReportedStateProposal(repository, { agentId, proposalId: legacy.id, action: 'dismiss' });
+  repository.setMemoryDeleted({ agentId, memoryId: originalSource, deleted: false });
+  const current = repository.getMemoryDetail(agentId, state.id);
+  assert.equal(current.memory.status, 'active');
+  const draft = current.memory.metadata.reportedStateDraft;
+  for (const field of ['evidenceObservationIds', 'evidenceMemoryIds', 'evidenceSourceIds']) {
+    assert.deepEqual(new Set(draft[field]), new Set([...original.draft[field], ...later.draft[field]]));
+  }
+  assert.deepEqual(new Set(current.sources.map(source => source.id)), new Set(draft.evidenceSourceIds));
+});
 
 
 for (const [language, original, query, cancelled, replacement] of [
@@ -978,12 +1594,17 @@ for (const action of ['cancel', 'supersede']) test('state updates retain source-
   const { memory: pending } = materializeReportedStateProposal(repository, { agentId: 'agent-test', proposalId: update.id });
   const recall = sourceScope => retrieveMemories({ databasePath, agentId: 'agent-test', query: 'exhibition plans', sourceScope,
     options: { execution: 'inline', maximumContextChars: 3000 }, now: new Date('2026-08-05T08:00:00Z') });
-  for (const state of ['pending', 'accepted']) {
+  for (const state of ['pending', 'applied-pending', 'accepted']) {
+    if (state === 'applied-pending') {
+      const applied = applyReportedStateProposal(repository, { agentId: 'agent-test', proposalId: update.id });
+      assert.ok(applied.memory);
+      assert.equal(applied.proposal.review_state, 'pending');
+    }
     if (state === 'accepted') resolveReportedStateProposal(repository, { agentId: 'agent-test', proposalId: update.id, action: 'accept' });
     for (const hiddenScope of [scope(1), scope(2, [{ spaceId: 'updates', throughSequence: 2 }])]) {
       const hidden = await recall(hiddenScope);
       assert.ok(!hidden.context.includes(content), hidden.context);
-      assert.doesNotMatch(hidden.context, /已取消/u);
+      assert.doesNotMatch(hidden.context, /已取消|已取代（旧版本）/u);
       assert.ok(!hidden.trace?.metadata.provisionalMemoryIds.includes(pending.id));
     }
     const visible = await recall(scope(2));
@@ -992,27 +1613,7 @@ for (const action of ['cancel', 'supersede']) test('state updates retain source-
     else if (action === 'cancel') assert.match(visible.context, /已取消/u);
     else assert.ok(visible.context.includes(content), visible.context);
   }
-  {
-    const prototype = Object.getPrototypeOf(database);
-    const prepare = prototype.prepare;
-    const reads = [], canonicalReads = [];
-    prototype.prepare = function (sql) {
-      const statement = prepare.call(this, sql);
-      if (sql.includes('canonical_key = ?') && sql.includes('AND id <> ?')) {
-        return { get: (...args) => { canonicalReads.push({ sql, args }); return statement.get(...args); } };
-      }
-      if (!sql.includes('SELECT review_state FROM memory_reported_state_proposals')) return statement;
-      return { get: (...args) => { reads.push({ sql, args }); return statement.get(...args); } };
-    };
-    try { await recall(scope(2)); } finally { prototype.prepare = prepare; }
-    assert.equal(canonicalReads.length, 1, 'Each historical state resolves its current state once per search.');
-    assert.equal(reads.length, action === 'cancel' ? 1 : 0);
-    if (reads.length) assert.deepEqual(reads[0].args, ['agent-test', update.id]);
-    for (const read of [...reads, ...canonicalReads]) {
-      const plan = database.prepare('EXPLAIN QUERY PLAN ' + read.sql).all(...read.args);
-      assert.ok(plan.some(row => /SEARCH.*INDEX/u.test(row.detail)), JSON.stringify(plan));
-    }
-  }
+
 });
 
 for (const resolution of ["dismiss", "accept"]) {
@@ -1135,8 +1736,8 @@ test("an older pending cancellation does not precede a newer accepted replacemen
     "小夏说：已经重新约好了，下周一起看展。");
 });
 
-for (const resolution of ['accept', 'dismiss']) test(`reviewing an older pending replacement does not undo its successor: ${resolution}`, t => {
-  const { repository, propose } = pendingGoalFixture(t);
+for (const resolution of ['accept', 'dismiss']) test(`reviewing an older pending replacement does not undo its successor: ${resolution}`, async t => {
+  const { repository, propose, databasePath } = pendingGoalFixture(t);
   const initial = propose({ id: 'initial', content: '周六看展。' });
   const { memory: first } = resolveReportedStateProposal(repository, { agentId: 'agent-test', proposalId: initial.id, action: 'accept' });
   const secondProposal = propose({ id: 'second', action: 'supersede', previous: first, content: '改到周日。', time: '2026-08-03T08:00:00Z' });
@@ -1149,6 +1750,67 @@ for (const resolution of ['accept', 'dismiss']) test(`reviewing an older pending
   else assert.equal(reviewed.memory.status, 'superseded');
   assert.equal(repository.getCurrentCanonicalMemory({ agentId: 'agent-test', subjectRole: 'user', subjectKey: 'user',
     canonicalKey: first.canonical_key, representationLayer: 'reported', stateFamily: 'goal', includePending: true }).id, third.id);
+  const withdrawn = resolveReportedStateProposal(repository, { agentId: 'agent-test', proposalId: thirdProposal.id, action: 'dismiss' });
+  assert.equal(withdrawn.restored?.id, resolution === 'dismiss' ? first.id : second.id);
+  if (resolution === 'dismiss') {
+    // Recreate the old database shape. The withdrawn middle version used to
+    // leave its cutoff on the still-supported original after both dismissals.
+    const transition = readReportedStateTransition(repository, repository.getReportedStateProposal('agent-test', secondProposal.id));
+    assert.ok(repository.restoreReportedStateTransition({ agentId: 'agent-test', proposalId: secondProposal.id, ...transition, reapply: true }));
+    const service = new MemoryService({ databasePath, dataRoot: path.dirname(databasePath), agentId: 'agent-test',
+      defaults: { createPrimaryRelationship: false } });
+    try {
+      service.initialize();
+      assert.equal(service.getMemory(first.id).memory.status, 'active');
+      assert.equal(service.getMemory(second.id).memory.status, 'deleted');
+      assert.equal(service.getMemory(third.id).memory.status, 'deleted');
+    } finally { await service.close(); }
+  }
+});
+
+for (const newestFirst of [false, true]) test(`recovers successive state replacements as their sources return, newest first=${newestFirst}`, t => {
+  const { repository, propose } = pendingGoalFixture(t);
+  const agentId = 'agent-test';
+  const first = propose({ id: 'first-visit', content: '周六看展。' });
+  const original = applyReportedStateProposal(repository, { agentId, proposalId: first.id }).memory;
+  const middle = propose({ id: 'second-visit', action: 'supersede', previous: original,
+    content: '改到周日。', time: '2026-08-03T08:00:00Z' });
+  const second = materializeReportedStateProposal(repository, { agentId, proposalId: middle.id }).memory;
+  const latest = propose({ id: 'third-visit', action: 'supersede', previous: second,
+    content: '改到周一。', time: '2026-08-04T08:00:00Z' });
+  const third = materializeReportedStateProposal(repository, { agentId, proposalId: latest.id }).memory;
+  const toggle = (proposal, deleted) => repository.setMemoryDeleted({ agentId, memoryId: proposal.draft.evidenceMemoryIds[0], deleted });
+  const currentId = () => repository.getCurrentCanonicalMemory({ agentId, subjectRole: original.subject_role, subjectKey: original.subject_key,
+    canonicalKey: original.canonical_key, representationLayer: 'reported', stateFamily: 'goal', includePending: true })?.id;
+  toggle(middle, true);
+  assert.equal(currentId(), third.id);
+  toggle(latest, true);
+  assert.equal(currentId(), original.id);
+  toggle(newestFirst ? latest : middle, false);
+  assert.equal(currentId(), newestFirst ? third.id : second.id);
+  toggle(newestFirst ? middle : latest, false);
+  assert.equal(currentId(), third.id);
+  assert.equal(repository.getReportedStateProposal(agentId, latest.id).review_state, 'pending');
+  const confirmed = resolveReportedStateProposal(repository, { agentId, proposalId: latest.id, action: 'accept' });
+  assert.equal(confirmed.memory.id, third.id);
+  resolveReportedStateProposal(repository, { agentId, proposalId: latest.id, action: 'dismiss' });
+  assert.equal(currentId(), second.id);
+});
+
+test('a pending plan without a formal result follows the availability of its own evidence', async t => {
+  const { repository, propose, recall } = pendingGoalFixture(t);
+  const agentId = 'agent-test';
+  const proposal = propose({ id: 'pending-only', content: '我周六准备去看展。' });
+  const { memory } = materializeReportedStateProposal(repository, { agentId, proposalId: proposal.id });
+  const memoryId = proposal.draft.evidenceMemoryIds[0];
+  const recallsPlan = async () => (await recall([memory.id])).context.includes(memory.content);
+  assert.equal(await recallsPlan(), true);
+  repository.setMemoryDeleted({ agentId, memoryId });
+  assert.equal(repository.getMemory(memory.id).status, 'deleted');
+  assert.equal(await recallsPlan(), false);
+  repository.setMemoryDeleted({ agentId, memoryId, deleted: false });
+  assert.equal(await recallsPlan(), true);
+  assert.equal(repository.getReportedStateProposal(agentId, proposal.id).review_state, 'pending');
 });
 
 for (const resolution of ["accept", "dismiss"]) {

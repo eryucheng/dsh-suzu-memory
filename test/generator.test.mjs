@@ -4,9 +4,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LONG_TERM_EXTRACTION_SCHEMA, parseGeneratedLongTermExtraction } from '@suzu-memory/extraction';
 import { createDshGenerator } from '../src/generator.mjs';
-import { analysisSchemaForCount, PREFERENCE_SPECIALIST_ANALYZERS, parsePreferenceSpecialistGeneration } from '@suzu-memory/analysis';
 import { resolveConfig } from '../src/config.mjs';
-import { proposeStructuresForBatch, prepareStructureGeneration } from '@suzu-memory/structurer';
+import { proposeStructuresForBatch, prepareStructureGeneration, planMemoryConsolidation, runMemoryConsolidation } from '@suzu-memory/structurer';
 import { host, textChunks, eventCandidate } from './helpers.mjs';
 
 const request = { schemaName: 'long-term-memory-extraction-v4', schema: LONG_TERM_EXTRACTION_SCHEMA, systemPrompt: '从对话中提取记忆。', input: '虚构对话。' };
@@ -15,28 +14,9 @@ function generator(ctx, controller = new AbortController(), overrides = {}) {
     timeoutMs: 5000, maxTokens: 8192, maximumOutputCharacters: 10000, ...overrides });
 }
 
-test('DSH accepts an input-sized analysis contract above eighty with the shared default output budget', async t => {
-  const definition = PREFERENCE_SPECIALIST_ANALYZERS.objectGrounding;
-  const memories = Array.from({ length: 81 }, (_, index) => ({ id: `memory-${index}`, sourceIds: [`source-${index}`] }));
-  const { ctx, adapter } = await host(t, options => {
-    const schema = JSON.parse(options.system.split('JSON 对象。不要输出 Markdown 或解释。\n').at(-1));
-    assert.equal(schema.properties.analyses.maxItems, 81);
-    assert.equal(JSON.parse(options.messages[0].content[0].text).memories.length, 81);
-    return textChunks(JSON.stringify({ analyses: memories.map(memory => ({ memoryId: memory.id, sourceIds: memory.sourceIds,
-      confidence: 0.9, rationale: 'The supplied statement supports this target.', targetMatch: 'exact', matchedLabel: 'swimming' })) }));
-  });
-  const result = await generator(ctx, new AbortController(), { maxTokens: resolveConfig({}).analysisMaxTokens, maximumOutputCharacters: 100000 })({
-    schemaName: definition.schemaName, schema: analysisSchemaForCount(definition.schema, memories.length),
-    analyzerRole: definition.role, systemPrompt: 'Analyze the supplied statements.', input: JSON.stringify({ memories }),
-  });
-  assert.equal(parsePreferenceSpecialistGeneration(definition.role, result.output, { maximumAnalyses: memories.length }).analyses.length, 81);
-  assert.equal(adapter.calls.length, 1);
-  assert.equal(adapter.calls[0].maxTokens, 32768);
-});
-
 test('structured generation uses the registered DSH route and maps token usage', async t => {
   const { ctx, adapter } = await host(t);
-  const result = await generator(ctx)(request);
+  const result = await generator(ctx, new AbortController(), { maxTokens: resolveConfig({}).analysisMaxTokens })(request);
   assert.deepEqual(result.output, { memories: [] });
   assert.equal(result.usage.input_tokens, 30);
   assert.equal(result.usage.cache_read_input_tokens, 10);
@@ -44,6 +24,7 @@ test('structured generation uses the registered DSH route and maps token usage',
   assert.equal(result.usage.output_tokens, 20);
   assert.match(adapter.calls[0].system, /memories/);
   assert.equal(adapter.calls[0].model, 'deepseek-test');
+  assert.equal(adapter.calls[0].maxTokens, 32768);
   assert.equal(adapter.calls[0].messages[0].content[0].text, request.input);
   assert.equal(adapter.calls[0].tools, undefined);
 });
@@ -56,18 +37,16 @@ test('DSH organization sends local references and retains canonical membership a
   ids.forEach((id, index) => repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: contents[index] }));
   const { ctx, adapter } = await host(t, options => {
     const input = JSON.parse(options.messages[0].content[0].text);
-    if (input.members) {
-      assert.ok(input.members.some(memory => memory.content === 'Lin returned to the space exhibit.'));
-      return textChunks(JSON.stringify({ title: 'Museum activities', content: 'Lin visits museum exhibitions and returns to the space exhibit.' }));
-    }
     if (input.candidateContainers.length) {
-      return textChunks(JSON.stringify({ creations: [], attachments: input.memories.map(memory => ({
-        targetMemoryId: input.candidateContainers[0].id, title: '', content: 'Museum activities.', memberIds: [memory.id],
-        confidence: 0.9, rationale: 'The visit develops the same topic.' })) }));
+      assert.ok(input.memories.some(memory => memory.content === 'Lin returned to the space exhibit.'));
+      return textChunks(JSON.stringify({ proposals: [{ operation: 'attach',
+        targetMemoryId: input.candidateContainers[0].id, memberIds: input.memories.map(memory => memory.id),
+        title: '', content: 'Lin visits museum exhibitions and returns to the space exhibit.', confidence: 0.9,
+      }] }));
     }
     assert.deepEqual(input.memories.map(memory => memory.content), contents);
     assert.ok(input.memories.every(memory => !ids.includes(memory.id)));
-    return textChunks(JSON.stringify({ attachments: [], creations: [{ kind: 'topic',
+    return textChunks(JSON.stringify({ proposals: [{ operation: 'create', kind: 'topic',
       title: 'Museum activities', content: 'Lin visited the museum and its exhibition.', subjectRole: 'unknown', subjectKey: '',
       memberIds: input.memories.map(memory => memory.id), actorRoles: [],
       confidence: 0.9, rationale: 'Both records describe museum activities.' }] }));
@@ -83,10 +62,39 @@ test('DSH organization sends local references and retains canonical membership a
   const updated = await proposeStructuresForBatch({ repository, agentId, memoryIds: nextIds,
     nearbyContainerIds: [result.proposed[0].result_memory_id], generator: generate });
   assert.deepEqual(updated.rejected, []); assert.equal(updated.proposed.length, 1);
-  assert.equal(adapter.calls.length, 3, 'Both attachments share one complete summary reconstruction through the real DSH route.');
+  assert.equal(adapter.calls.length, 2, 'The two membership decisions share one attachment request through DSH.');
   const topic = repository.getMemory(result.proposed[0].result_memory_id);
   assert.match(topic.content, /returns to the space exhibit/);
   assert.equal(repository.listTopicMembers({ agentId, topicId: topic.id }).length, 4);
+});
+
+test('DSH sends one combined organization request with shared evidence for the new and old memories', async t => {
+  const database = openMemoryDatabase(':memory:'); t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = 'owner';
+  const text = 'Lin booked a visit. The museum closed, so Lin cancelled.';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'visit', content: text });
+  for (const id of ['booked', 'closed', 'cancelled']) {
+    repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', title: id, content: id });
+    repository.linkSource(id, source.id);
+  }
+  const { ctx, adapter } = await host(t, options => {
+    const input = JSON.parse(options.messages[0].content[0].text);
+    assert.deepEqual(input.memories.map(memory => memory.title).sort(), ['cancelled', 'closed']);
+    assert.deepEqual(input.historicalMaterial.memories.map(memory => memory.title), ['booked']);
+    assert.deepEqual(input.sourceRecords.map(record => record.content), [text]);
+    assert.deepEqual(input.historicalMaterial.sourceRecords, []);
+    const target = input.historicalMaterial.memories[0];
+    const matches = input.continuityEvents.map(({ memoryId }) => ({ memoryId, resolution: 'matched',
+      candidateId: target.id, relation: 'same_thread', memorySourceIds: [input.sourceRecords[0].id],
+      candidateSourceIds: target.sourceIds, rationale: 'The records refer to the same visit.' }));
+    return textChunks(JSON.stringify({ structure: { creations: [], attachments: null }, relations: { proposals: [] }, continuity: { matches } }));
+  });
+  const generate = generator(ctx);
+  const plan = planMemoryConsolidation({ repository, agentId, triggerMemoryIds: ['closed', 'cancelled'], organizeNewMemories: true });
+  const result = await runMemoryConsolidation({ repository, agentId, runId: plan.id, structureGenerator: generate, relationGenerator: generate });
+  assert.equal(result.status, 'no-proposals', result.error);
+  assert.equal(adapter.calls.length, 1);
+  assert.equal(repository.getMemory('cancelled').metadata.eventContinuity.targetMemoryId, 'booked');
 });
 
 test('rejects invalid JSON and delivers candidate validation to the owning Memory task', async t => {
@@ -94,6 +102,7 @@ test('rejects invalid JSON and delivers candidate validation to the owning Memor
   const generate = generator(ctx);
   await assert.rejects(generate(request), error => {
     assert.equal(error.code, 'MEMORY_OUTPUT_INVALID');
+    assert.equal(error.rawOutput, 'invalid');
     assert.equal(error.model, 'deepseek-test');
     assert.equal(error.usage.input_tokens, 30);
     assert.equal(error.usage.output_tokens, 20);
@@ -138,14 +147,14 @@ test('cancellation and output limits release an in-flight stream', async t => {
   assert.equal(returned, true);
 });
 
-test('the DSH route preserves valid candidates and splits one repaired candidate into multiple memories', async t => {
+test('the DSH route recovers a broken envelope and only repairs the invalid candidate', async t => {
   const valid = eventCandidate('User visited the museum.');
   const corrected = { ...eventCandidate('User attended a concert.'), title: 'Concert visit' };
   const another = { ...eventCandidate('User watched fireworks.'), title: 'Fireworks' };
   const invalid = { ...corrected, content: 'User attended a concert and watched fireworks.', classification: { category: 'invalid-kind' } };
-  const { ctx, adapter } = await host(t, (_options, count) => textChunks(JSON.stringify(count === 1
-    ? { memories: [valid, invalid] }
-    : { results: [{ candidateIndex: 1, status: 'repaired', memories: [corrected, another] }] })));
+  const { ctx, adapter } = await host(t, (_options, count) => textChunks(count === 1
+    ? JSON.stringify({ memories: [valid, invalid] }).slice(0, -1)
+    : JSON.stringify({ results: [{ candidateIndex: 1, status: 'repaired', memories: [corrected, another] }] })));
   const identity = { spaceId: 'test-space', companionId: 'agent', companionName: 'Companion',
     primaryUserId: 'user', primaryUserName: 'User' };
   const database = openMemoryDatabase(':memory:');
@@ -163,6 +172,6 @@ test('the DSH route preserves valid candidates and splits one repaired candidate
   assert.deepEqual(result.candidateResults.map(candidate => candidate.status), ['created', 'created', 'created']);
   assert.deepEqual(result.candidateResults.map(candidate => candidate.candidate.content), [valid.content, corrected.content, another.content]);
   const repair = JSON.parse(adapter.calls[1].messages[0].content[0].text);
-  assert.deepEqual(repair.candidates.map(item => [item.candidateIndex, item.candidate]), [[1, invalid]]);
+  assert.deepEqual(repair.candidates.map(item => [item.candidateIndex, item.draft]), [[1, { memories: [invalid] }]]);
   assert.equal(result.generationDiagnostics.unresolvedCandidateCount, 0);
 });

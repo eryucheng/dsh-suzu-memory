@@ -58,7 +58,9 @@ async function acquire(databasePath, signal, idleTimeoutMs) {
     if (!job) return;
     if (message.type === 'embedding') {
       try {
-        const value = await job.scope(() => job.embeddingProvider(message.text, { signal: job.controller.signal }));
+        const value = await job.scope(() => message.texts
+          ? job.embeddingProvider.embedMany(message.texts, { signal: job.controller.signal })
+          : job.embeddingProvider(message.text, { signal: job.controller.signal }));
         if (pool.jobs.has(message.id)) worker.postMessage({ type: 'embedding-result', callId: message.callId, value });
       } catch (error) {
         if (pool.jobs.has(message.id)) worker.postMessage({ type: 'embedding-result', callId: message.callId, error: errorValue(error) });
@@ -66,7 +68,12 @@ async function acquire(databasePath, signal, idleTimeoutMs) {
     } else if (message.type === 'result') {
       pool.jobs.delete(message.id); job.cleanup();
       if (message.error) job.reject(Object.assign(new Error(message.error.message), message.error));
-      else job.resolve(message.value);
+      else {
+        message.documents?.forEach((document, index) => {
+          if (document) Object.defineProperty(message.value.records[index], 'document', { value: document });
+        });
+        job.resolve(message.value);
+      }
       idle(pool);
     }
   });
@@ -134,7 +141,8 @@ export async function retrieveMemories(input = {}) {
     const cleanup = () => signal?.removeEventListener('abort', onAbort);
     pool.jobs.set(id, { resolve, reject, cleanup, embeddingProvider, controller: new AbortController(), scope: AsyncLocalStorage.snapshot() });
     signal?.addEventListener('abort', onAbort, { once: true });
-    pool.worker.postMessage({ type: 'retrieve', id, input: clone, embedding: typeof embeddingProvider === 'function' });
+    pool.worker.postMessage({ type: 'retrieve', id, input: clone, embedding: typeof embeddingProvider === 'function',
+      embeddingBatch: typeof embeddingProvider?.embedMany === 'function' });
     if (signal?.aborted) onAbort();
   });
 }

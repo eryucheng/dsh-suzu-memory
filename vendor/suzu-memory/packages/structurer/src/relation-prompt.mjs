@@ -1,36 +1,31 @@
 import { DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit, proposalSchemaForLimit } from './prompt.mjs';
+import { MEMORY_EXPLANATORY_RELATIONS, OrganizationCandidateError } from '@suzu-memory/core';
 
 function clean(value) {
   return String(value ?? "").trim();
 }
 
 export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
-  type: "object",
+  type: 'object',
   additionalProperties: false,
-  required: ["proposals"],
+  required: ['proposals'],
   properties: {
     proposals: {
-      type: "array",
+      type: 'array',
       maxItems: DEFAULT_MAXIMUM_PROPOSALS,
       items: {
-        type: "object",
+        type: 'object',
         additionalProperties: false,
-        required: [
-          "relation", "fromMemoryId", "toMemoryId",
-          "evidenceSourceIds", "confidence", "rationale",
-        ],
+        required: ['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale'],
         properties: {
-          relation: { type: "string", enum: ["causes"] },
-          fromMemoryId: { type: "string", minLength: 1 },
-          toMemoryId: { type: "string", minLength: 1 },
-          evidenceSourceIds: {
-            type: "array",
-            minItems: 1,
-            uniqueItems: true,
-            items: { type: "string", minLength: 1 },
-          },
-          confidence: { type: "number", minimum: 0, maximum: 1 },
-          rationale: { type: "string", minLength: 1 },
+          relation: { type: 'string', enum: Object.keys(MEMORY_EXPLANATORY_RELATIONS),
+            description: 'causes 表示引发的变化，reason_for 表示行动或决定的理由，condition_for 表示适用条件。' },
+          fromMemoryId: { type: 'string', minLength: 1, description: '原因、理由或条件对应的记忆 ID。' },
+          toMemoryId: { type: 'string', minLength: 1, description: '受它影响的行动、决定或状态对应的记忆 ID。' },
+          evidenceSourceIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 } },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
+          rationale: { type: 'string', minLength: 1, description: '说明 fromMemoryId 的原因如何影响 toMemoryId 的具体事项，保留解释者及原话的确定程度。' },
+          scope: { anyOf: [{ type: 'string' }, { type: 'null' }], description: '原话表达的适用时间、对象或场景，未说明时留空。' },
         },
       },
     },
@@ -38,10 +33,14 @@ export const MEMORY_RELATION_OUTPUT_SCHEMA = Object.freeze({
 });
 
 export function relationOutputSchema(maximumProposals, { excerpted = false } = {}) {
-  const schema = proposalSchemaForLimit(MEMORY_RELATION_OUTPUT_SCHEMA, maximumProposals);
+  const template = MEMORY_RELATION_OUTPUT_SCHEMA;
+  const { maxItems, ...proposals } = template.properties.proposals;
+  const schema = maximumProposals === null
+    ? { ...template, properties: { ...template.properties, proposals } }
+    : proposalSchemaForLimit(template, maximumProposals);
   if (!excerpted) return schema;
   return { ...schema, required: [...schema.required, 'needsFullEvidence'],
-    properties: { ...schema.properties, needsFullEvidence: { type: 'boolean' } } };
+    properties: { ...schema.properties, needsFullEvidence: { type: 'boolean', description: '需要完整原话才能判断时为 true。' } } };
 }
 
 export function buildRelationGenerationInput(snapshot, { excerpted = false } = {}) {
@@ -53,7 +52,8 @@ export function buildRelationGenerationInput(snapshot, { excerpted = false } = {
     const range = excerpted && snapshot.sourceExcerpts?.get(source.id);
     return range ? { ...source, content: source.content.slice(range.start, range.end), excerpt: true } : source;
   });
-  return JSON.stringify({ memories, sourceRecords, retrospectiveContext });
+  return JSON.stringify({ memories, sourceRecords, retrospectiveContext,
+    ...(snapshot.relationContext ? { relationContext: snapshot.relationContext } : {}) });
 }
 
 export function parseRelationGeneration(value, { maximumProposals = DEFAULT_MAXIMUM_PROPOSALS } = {}) {
@@ -73,15 +73,15 @@ export function parseRelationGeneration(value, { maximumProposals = DEFAULT_MAXI
   if (!Array.isArray(parsed.proposals)) {
     throw new Error("Memory relation generator output requires a proposals array.");
   }
-  const limit = proposalCountLimit(maximumProposals);
+  const limit = maximumProposals === null ? Infinity : proposalCountLimit(maximumProposals);
   if (parsed.proposals.length > limit) {
     throw new Error(`Memory relation generator returned more than ${limit} proposals.`);
   }
   return {
     ...(Object.hasOwn(parsed, 'needsFullEvidence') ? { needsFullEvidence: parsed.needsFullEvidence } : {}),
     proposals: parsed.proposals.map((proposal, index) => {
-      if (!proposal || typeof proposal !== "object" || Array.isArray(proposal)) {
-        throw new Error(`Relation proposal ${index} must be an object.`);
+      if (proposal instanceof OrganizationCandidateError || !proposal || typeof proposal !== "object" || Array.isArray(proposal)) {
+        return proposal;
       }
       return {
         relation: clean(proposal.relation),
@@ -92,6 +92,7 @@ export function parseRelationGeneration(value, { maximumProposals = DEFAULT_MAXI
           : [],
         confidence: proposal.confidence,
         rationale: clean(proposal.rationale),
+      ...(Object.hasOwn(proposal, 'scope') ? { scope: proposal.scope ?? '' } : {}),
       };
     }),
   };

@@ -1,75 +1,51 @@
-import { DEFAULT_MEMORY_TIME_ZONE, dateKeyInTimeZone, resolveCalendarExpression, sourceCalendarTimeKnown } from '@suzu-memory/core';
+import { calendarArgumentFields, dateKeyInTimeZone, instantForLocalClock, isValidCalendarDate, normalizeCalendarRange,
+  resolveCalendarArguments, sourceCalendarTimeKnown } from '@suzu-memory/core';
+import { EXTRACTION_MODEL_SOURCE_REFERENCE } from './evidence-references.mjs';
 
-function calendarClaims(text, anchor, timeZone) {
-  let grammar = String(text || '');
-  const claims = [];
-  for (;;) {
-    const parsed = resolveCalendarExpression(grammar, anchor, timeZone), span = parsed.span;
-    if (!span || span.end <= span.start) break;
-    if (parsed.matched && parsed.precision === 'exact' && parsed.startDate && parsed.endDate) {
-      claims.push({ expression: parsed.expression, startDate: parsed.startDate, endDate: parsed.endDate, offset: span.start });
-    }
-    grammar = grammar.slice(0, span.start) + ' '.repeat(span.end - span.start) + grammar.slice(span.end);
-  }
-  return claims;
+export const EXTRACTION_MODEL_CALENDAR_TIME = {
+  type: 'object', additionalProperties: false, required: ['ref'],
+  properties: {
+    ref: { ...EXTRACTION_MODEL_SOURCE_REFERENCE, description: '时间依据所在的正文消息或片段引用，属于本条证据。程序使用该消息的发言日。' },
+    ...calendarArgumentFields('发言日'),
+    spansRange: { type: 'boolean', description: '事件明确贯穿整个区间时填 true。区间内哪天发生还不确定时省略。' },
+    clock: { type: 'string', pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$', description: '已确定到具体日且有明确钟点时填写当地 24 小时制 HH:mm。只说早晚或下午时为空。' },
+  },
+};
+
+export function resolveExtractionCalendarTime(value, message, timeZone) {
+  if (!message) return null;
+  const anchor = sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata })
+    ? dateKeyInTimeZone(message.timestamp, timeZone) : '';
+  const range = resolveCalendarArguments(anchor, value);
+  if (!range) return null;
+  if (range.precision !== 'day') return {
+    range: { ...range, ...(value.spansRange === true ? { spansRange: true } : {}) }, sourceRef: message.memoryRef,
+  };
+  const date = range.startDate;
+  const start = instantForLocalClock(date, value.clock, timeZone);
+  return { date, ...(start ? { start } : {}), sourceRef: message.memoryRef };
 }
 
-/** Compare only explicit, resolvable calendar claims against this candidate's own sources. */
-export function createExtractionTimeValidator(messages = [], timeZone = DEFAULT_MEMORY_TIME_ZONE) {
-  const byRef = new Map(messages.map(message => [message.memoryRef, message])), parsedSources = new Map();
-  const sourceFor = ref => {
-    if (!parsedSources.has(ref)) {
-      const message = byRef.get(ref), anchor = message?.timestamp;
-      const known = sourceCalendarTimeKnown({ ...message, metadata: message?.sourceMetadata || message?.metadata });
-      const day = known ? dateKeyInTimeZone(anchor, timeZone) : '';
-      const claims = day ? calendarClaims(message.text, anchor, timeZone) : [];
-      parsedSources.set(ref, { ref, anchor, day, claims });
-    }
-    return parsedSources.get(ref);
-  };
-  return candidate => {
-    if (candidate.eventDate && candidate.eventStart
-      && candidate.eventDate !== dateKeyInTimeZone(candidate.eventStart, timeZone)) {
-      throw Object.assign(new Error('Temporal conflict: the event date and start time identify different days in ' + timeZone + '.'), {
-        code: 'MEMORY_EXTRACTION_TIME_CONFLICT',
-      });
-    }
-    const sources = (candidate.sourceRefs || []).map(sourceFor);
-    const dated = sources.filter(source => source.claims.length);
-    const anchors = [...new Map(sources.filter(source => source.day).map(source => [source.day, source.anchor])).values()];
-    if (!anchors.length) return;
-    const versions = anchors.map(anchor => calendarClaims([candidate.title || '', candidate.content].join('\n'), anchor, timeZone));
-    const overlaps = (claim, source) => claim.startDate <= source.endDate && claim.endDate >= source.startDate;
-    // A summary may legitimately mention both when an event happened and when
-    // it was reported. Message dates support reporting anchors in the text,
-    // but do not override a conflicting event interval in the date fields.
-    const supported = dated.flatMap(source => source.claims);
-    const reportingDays = new Set(sources.map(source => source.day).filter(Boolean));
-    const claims = versions[0] || [];
-    for (const claim of dated.length ? claims : []) {
-      if (versions.some(values => values.some(value => value.offset === claim.offset
-        && (supported.some(source => overlaps(value, source))
-          || value.startDate === value.endDate && reportingDays.has(value.startDate))))) continue;
-      conflict(claim);
-    }
-    // Without an explicit time in the summary, a source's other dated event
-    // cannot determine which event this candidate describes.
-    if (candidate.kind !== 'event' || !claims.length) return;
-    for (const field of ['eventDate', 'eventStart', 'eventEnd']) {
-      if (!candidate[field]) continue;
-      const day = field === 'eventDate' ? candidate[field] : dateKeyInTimeZone(candidate[field], timeZone);
-      if (day && !versions.some(values => values.some(claim => overlaps({ startDate: day, endDate: day }, claim)))) {
-        conflict({ expression: field + '=' + candidate[field], startDate: day, endDate: day }, 'summary');
-      }
-    }
-    function conflict(claim, basis = 'source') {
-      const describe = values => values.map(value => value.expression + ' [' + value.startDate + '..' + value.endDate + ']').join(', ');
-      const details = basis === 'summary' ? 'summary time (' + describe(claims) + ')'
-        : 'cited source time (' + dated.map(source => source.ref + ': ' + describe(source.claims)).join('; ') + ')';
-      throw Object.assign(new Error('Temporal conflict: ' + claim.expression + ' [' + claim.startDate + '..' + claim.endDate
-        + '] contradicts the ' + details + '. Preserve the source time and its precision.'), {
-        code: 'MEMORY_EXTRACTION_TIME_CONFLICT',
-      });
-    }
-  };
+const clean = value => typeof value === 'string' ? value.trim() : '';
+
+function zonedInstant(value) {
+  const text = clean(value);
+  return /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/u.test(text)
+    && isValidCalendarDate(text.slice(0, 10)) && Number.isFinite(Date.parse(text)) ? text : null;
+}
+
+/** An unusable time field limits date queries, independently of the event itself. */
+export function normalizeExtractionTime(value, timeZone) {
+  const suppliedDate = clean(typeof value === 'string' ? value : value?.date);
+  const date = isValidCalendarDate(suppliedDate) ? suppliedDate : null;
+  const start = zonedInstant(value?.start);
+  const end = zonedInstant(value?.end);
+  if ((date && start && date !== dateKeyInTimeZone(start, timeZone))
+    || (start && end && Date.parse(end) < Date.parse(start))) return null;
+  const sourceRef = /^M[0-9]{4}$/u.test(clean(value?.sourceRef)) ? clean(value.sourceRef) : '';
+  const range = sourceRef && !date && !start && !end ? normalizeCalendarRange(value?.range) : null;
+  return date || start || end || range ? {
+    ...(date ? { date } : {}), ...(start ? { start } : {}), ...(end ? { end } : {}),
+    ...(range ? { range } : {}), ...(sourceRef ? { sourceRef } : {}),
+  } : null;
 }

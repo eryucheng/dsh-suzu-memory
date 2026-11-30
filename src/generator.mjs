@@ -62,7 +62,11 @@ export function createDshGenerator({ llm, resolveRoute, signal, getSignal, timeo
         .replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '');
       let output;
       try { output = JSON.parse(text); }
-      catch (cause) { throw Object.assign(new Error('记忆分析没有返回有效 JSON。', { cause }), { code: 'MEMORY_OUTPUT_INVALID' }); }
+      catch (cause) {
+        const error = Object.assign(new Error('记忆分析没有返回有效 JSON。', { cause }), { code: 'MEMORY_OUTPUT_INVALID' });
+        Object.defineProperty(error, 'rawOutput', { value: text });
+        throw error;
+      }
       // The owning Memory task validates candidates and retains valid siblings.
       return { output: typeof request.decodeOutput === 'function' ? request.decodeOutput(output) : output, ...responseInfo() };
     } catch (error) {
@@ -72,6 +76,7 @@ export function createDshGenerator({ llm, resolveRoute, signal, getSignal, timeo
   };
   generate.supportsCombinedStateAnalysis = true;
   generate.supportsCombinedConsolidation = true;
+  generate.supportsPlannedOrganization = true;
   generate.measureRequest = request => JSON.stringify(modelMessages(request)).length;
   return generate;
 }

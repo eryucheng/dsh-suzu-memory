@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import test from 'node:test';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { planMemoryConsolidation } from '@suzu-memory/structurer';
 import { DshMemoryRuntime } from '../src/runtime.mjs';
 import { resolveConfig } from '../src/config.mjs';
 import { sourceScope, sessionMemoryId } from '../src/events.mjs';
@@ -35,6 +36,48 @@ test('committed conversation text keeps host identities and excludes injected co
   assert.deepEqual(new Set(events.map(event => event.actor_role)), new Set(['user', 'companion']));
   assert.ok(events.every(event => event.metadata.eventSource.dsh.sessionId === value.id));
   assert.ok(events.every(event => event.metadata.eventSource.dsh.messageId));
+});
+
+test('one manual maintenance continues when consecutive plans change without reducing the pending count', async t => {
+  const facts = ['今天我参观了灯塔博物馆。', '今天我坐船去海岛。', '今天我在码头买了明信片。', '今天我和同事在书店见面。'];
+  const { ctx } = await host(t, options => {
+    const { properties } = JSON.parse(options.system.split('JSON 对象。不要输出 Markdown 或解释。\n').at(-1));
+    const input = properties.structure ? JSON.parse(options.messages[0].content[0].text) : null;
+    const structure = { creations: [], attachments: null };
+    const output = properties.memories ? { memories: facts.map((fact, index) => ({ ...eventCandidate(fact), title: `当天经历 ${index + 1}` })) }
+      : properties.structure && properties.relations ? { structure: { proposals: [] }, relations: { proposals: [] },
+        ...(properties.continuity && { continuity: { matches: (input.continuityEvents || []).map(({ memoryId }) => ({
+          memoryId, resolution: 'new', candidateId: '', relation: '', rationale: 'A separate event.',
+        })) } }) }
+      : properties.creations ? structure
+      : Object.fromEntries(Object.entries(properties).map(([key, field]) => [key,
+        field.type === 'array' ? [] : field.type === 'boolean' ? false : field.enum?.[0] || '']));
+    return textChunks(JSON.stringify(output));
+  });
+  const runtime = new DshMemoryRuntime(ctx, config({ consoleEnabled: false, maximumConsolidationRuns: 1 }), () => true);
+  t.after(() => runtime.close());
+  const value = session();
+  user(value, facts.join(''));
+  assistant(value, '记住今天的行程了。');
+  const { entry } = runtime.consume(value), { memory } = entry;
+  assert.equal((await memory.processPendingEvents({ generator: entry.generator, runMaintenance: false, sourceScope: sourceScope(value) })).status, 'processed');
+  const originalPlanIds = memory.withRepository(repository => {
+    const agentId = memory.agentId;
+    const events = repository.listMemories(agentId, { kinds: ['event'] }).items;
+    const pairs = [events.slice(0, 2), events.slice(2)];
+    const plans = pairs.map(pair => planMemoryConsolidation({ repository, agentId, triggerMemoryIds: pair.map(event => event.id) }));
+    for (const [event] of pairs) repository.editMemoryManually({ agentId, memoryId: event.id, patch: { content: `${event.content} 我又确认了一遍。` } });
+    return plans.map(plan => plan.id);
+  });
+
+  const maintained = await runtime.maintain(value, { force: true });
+  assert.equal(maintained.status, 'completed', JSON.stringify(maintained));
+  const runs = memory.withRepository(repository => repository.listConsolidationRuns(memory.agentId), { readOnly: true });
+  for (const id of originalPlanIds) {
+    assert.equal(runs.find(run => run.id === id)?.status, 'cancelled');
+    assert.equal(runs.find(run => run.metadata.replannedFrom === id)?.status, 'no_proposals');
+  }
+  assert.ok(runs.every(run => ['completed', 'no_proposals', 'cancelled'].includes(run.status)));
 });
 
 test('resume consumes only the missing suffix and repeated notifications read no history', async t => {
