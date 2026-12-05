@@ -9,7 +9,7 @@
   <a href="#记忆效果"><img src="https://img.shields.io/badge/LoCoMo-92.53%25-9365cb?style=for-the-badge" alt="LoCoMo 勘误版准确率 92.53%"></a>
   <a href="#记忆效果"><img src="https://img.shields.io/badge/%E5%A4%A7%E8%82%A5%E9%B1%BC_v1-96.50%25-b07fd8?style=for-the-badge" alt="大肥鱼 v1 准确率 96.50%"></a>
   <a href="https://github.com/eryucheng/dsh-suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/dsh-suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
-  <a href="https://github.com/eryucheng/dsh-suzu-memory/releases/latest"><img src="https://img.shields.io/badge/release-v0.9.0-9365cb?style=for-the-badge" alt="版本 0.9.0"></a>
+  <a href="https://github.com/eryucheng/dsh-suzu-memory/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.0-9365cb?style=for-the-badge" alt="版本 1.0.0"></a>
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.2.1--rc.3-4d6bfe?style=for-the-badge" alt="适配 DSH 0.2.1-rc.3"></a>
   <a href="package.json"><img src="https://img.shields.io/badge/Node.js-22.19%2B_%7C_24%2B-5fa04e?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js 22.19+ 或 24+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-777bc4?style=for-the-badge" alt="Apache License 2.0"></a>
@@ -127,17 +127,17 @@
 
 | 项目 | 版本要求 |
 | --- | --- |
-| 插件版本 | `0.9.0` |
+| 插件版本 | `1.0.0` |
 | DeepSeek Harness | `>=0.2.1-rc.2 <0.3.0-0`（开发与测试使用 `0.2.1-rc.3`） |
 | Node.js | `^22.19.0` 或 `>=24.0.0`（桌面版使用 DSH 自带运行时，无需另装） |
 
 ### 安装与开启
 
-1. 从 [Releases](https://github.com/eryucheng/dsh-suzu-memory/releases/latest) 下载 `dsh-suzu-memory-0.9.0.tgz`，**保持 `.tgz` 格式，不要解压**。
+1. 从 [Releases](https://github.com/eryucheng/dsh-suzu-memory/releases/latest) 下载 `dsh-suzu-memory-1.0.0.tgz`，**保持 `.tgz` 格式，不要解压**。
 2. 打开 DSH 的「插件」页面，选择「添加插件 → 安装第三方插件」。
 3. 在「包名或地址」中填入安装包的**绝对路径**（不加引号），例如：
    ```text
-   D:/Downloads/dsh-suzu-memory-0.9.0.tgz
+   D:/Downloads/dsh-suzu-memory-1.0.0.tgz
    ```
    也可以直接填写 npm 包名 `dsh-suzu-memory`，或 Release 页中 `.tgz` 的下载链接。安装包已打包 Memory 核心；请不要填写 Git 仓库地址，直接从 Git 安装会因无法解析内部依赖而失败。
 4. 完成安装并确认 `dsh-suzu-memory` 已启用；若 DSH 提示重启，重启一次即可。
@@ -155,7 +155,7 @@
 Web 部署时，填写的安装包路径必须是 **DSH 服务所在机器**上的文件路径。也可以用命令行安装到 Web profile：
 
 ```powershell
-dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-0.9.0.tgz"
+dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 ```
 
 桌面版建议通过插件页面安装。如需用命令行管理桌面版插件，请使用桌面版安装目录下 `resources/runtime/cli/bin/` 自带的 `dsh`（Windows 上是 `dsh.cmd`），用法见 [DSH 桌面版命令行说明](https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/apps/desktop/README.md#bundled-command-runtime)。通过 npm 全局安装的 `dsh` 无法管理桌面版 profile。
@@ -437,7 +437,7 @@ New-Item -ItemType Directory -Force ./dist
 npm pack --pack-destination ./dist
 ```
 
-执行后会生成 `dist/dsh-suzu-memory-0.9.0.tgz`，按[快速开始](#快速开始)安装即可。测试套件包含基于 DSH 官方运行时的集成测试以及上游核心回归测试，使用受控模型适配器，不需要真实 API Key。
+执行后会生成 `dist/dsh-suzu-memory-1.0.0.tgz`，按[快速开始](#快速开始)安装即可。测试套件包含基于 DSH 官方运行时的集成测试以及上游核心回归测试，使用受控模型适配器，不需要真实 API Key。
 
 ```text
 dsh-suzu-memory/
