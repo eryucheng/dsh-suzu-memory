@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="#记忆效果"><img src="https://img.shields.io/badge/LoCoMo_v2-92.53%25-9365cb?style=for-the-badge" alt="LoCoMo 勘误版 v2 准确率 92.53%"></a>
+  <a href="#记忆效果"><img src="https://img.shields.io/badge/LoCoMo-92.53%25-9365cb?style=for-the-badge" alt="LoCoMo 勘误版准确率 92.53%"></a>
   <a href="#记忆效果"><img src="https://img.shields.io/badge/%E5%A4%A7%E8%82%A5%E9%B1%BC_v1-96.50%25-b07fd8?style=for-the-badge" alt="大肥鱼 v1 准确率 96.50%"></a>
   <a href="https://github.com/eryucheng/dsh-suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/dsh-suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
   <a href="https://github.com/eryucheng/dsh-suzu-memory/releases/latest"><img src="https://img.shields.io/badge/release-v0.9.0-9365cb?style=for-the-badge" alt="版本 0.9.0"></a>
@@ -28,7 +28,7 @@
 
 <br>
 
-长对话经过几轮压缩，早先聊过的细节往往只剩几行摘要。**DSH Suzu Memory** 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件，内置已同步至上游 [`0eb57c2`](UPSTREAM.json) 的 [Suzu Memory](https://github.com/eryucheng/suzu-memory) 引擎：对话原话先存进本地 SQLite，后台分批整理成经历与 **十二维人物心智状态**，模型需要回想时自主调用 `suzu_memory_search` 按需召回，每条记忆都能追溯到当时的原话。
+长对话经过几轮压缩，早先聊过的细节往往只剩几行摘要。**DSH Suzu Memory** 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的长期记忆插件，内置 [Suzu Memory](https://github.com/eryucheng/suzu-memory) 引擎：对话原话先存进本地 SQLite，后台分批整理成经历与 **十二维人物心智状态**，模型需要回想时自主调用 `suzu_memory_search` 按需召回，每条记忆都能追溯到当时的原话。
 
 插件还可以按会话接管人设与压缩摘要的写法，并自动分段压缩长历史——让摘要只负责接住当前话题，被压掉的细节安心交给长期记忆。
 
@@ -79,14 +79,14 @@
 
 ## 记忆效果
 
-插件内置的 Suzu Memory 引擎已同步至上游主干 `0eb57c2`，以下为该主干版本的全量实测成绩（两项基准全程 0 报错）：
+内置 Suzu Memory 引擎在中英文长对话两项基准上的实测成绩如下：
 
 | 基准 | 评测范围 | 答对 / 总题数 | 准确率 |
 | --- | --- | ---: | ---: |
-| [LoCoMo（勘误版 v2）](https://github.com/eryucheng/suzu-memory/blob/main/benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,425 / 1,540 | **92.53%** |
+| [LoCoMo（勘误版）](https://github.com/eryucheng/suzu-memory/blob/main/benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,425 / 1,540 | **92.53%** |
 | 大肥鱼 v1（`natural-timegrid-20261101-v2`） | 6 个人设中文长对话 | 689 / 714 | **96.50%** |
 
-- **LoCoMo（勘误版 v2）分类准确率**：单跳 **96.20%**（809 / 841）、时间 **94.70%**（304 / 321）、多跳 **85.46%**（241 / 282）、开放域 **73.96%**（71 / 96）。模型使用 `deepseek-v4-flash`（关闭思考，温度 0）通过 `suzu_memory_search` 按需检索作答，平均每题检索 2.28 次，类别 5 不计分。
+- **LoCoMo（勘误版）分类准确率**：单跳 **96.20%**（809 / 841）、时间 **94.70%**（304 / 321）、多跳 **85.46%**（241 / 282）、开放域 **73.96%**（71 / 96）。模型使用 `deepseek-v4-flash`（关闭思考，温度 0）通过 `suzu_memory_search` 按需检索作答，类别 5 不计分。
 - **大肥鱼 v1 逐人设成绩**：
 
 | 人设 | P01 | P12 | P14 | P16 | P17 | P20 | **合计** |
