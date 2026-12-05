@@ -1,12 +1,17 @@
 const boundaries = /[，,。？！!?；;\n]/u;
 const brackets = new Map([['“', '”'], ['「', '」'], ['『', '』'], ['（', '）'], ['(', ')'], ['《', '》'], ['[', ']']]);
 export const EXTRACTION_MODEL_SOURCE_REFERENCE = { type: 'string', pattern: '^M[0-9]{4}(?:\\.[1-9][0-9]*)?$' };
+const evidenceReferencePattern = new RegExp(EXTRACTION_MODEL_SOURCE_REFERENCE.pattern, 'u');
+export const isExtractionEvidenceReference = ref => typeof ref === 'string' && evidenceReferencePattern.test(ref);
 
 export const EXTRACTION_MODEL_EVIDENCE = {
   type: 'array',
   minItems: 1,
   items: EXTRACTION_MODEL_SOURCE_REFERENCE,
-  description: '首项为核心证据，后续为支持同一事项的其他正文消息编号。',
+  description: {
+    zh: '首项为核心证据，后续为支持同一事项的其他正文消息编号。',
+    en: 'List the primary evidence reference first, then the other source messages that support the same matter.',
+  },
 };
 export const EXTRACTION_MODEL_DATE = { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' };
 
@@ -20,7 +25,9 @@ function splitEvidenceFragments(text) {
     if (char === closing.at(-1)) closing.pop();
     else if (brackets.has(char)) closing.push(brackets.get(char));
     const numericComma = char === ',' && /\d/u.test(text[index - 1] || '') && /\d/u.test(text[index + 1] || '');
-    if (!closing.length && hasText && boundaries.test(char) && !numericComma && index + 1 < text.length) {
+    const spacedPeriod = char === '.' && /\s/u.test(text[index + 1] || '');
+    if (!closing.length && hasText && (boundaries.test(char) || spacedPeriod)
+      && !numericComma && index + 1 < text.length) {
       fragments.push(text.slice(start, index + 1));
       start = index + 1;
       hasText = false;
@@ -36,12 +43,45 @@ function splitEvidenceFragments(text) {
 
 /** Add addresses to the model's view. Stored text retains its original spelling and spacing. */
 export function formatExtractionEvidence(text, sourceRef, references) {
-  references.set(sourceRef, sourceRef);
+  references?.set(sourceRef, sourceRef);
   return splitEvidenceFragments(text).map((fragment, index) => {
     const ordinal = index + 1;
-    references.set(sourceRef + '.' + ordinal, sourceRef);
+    references?.set(sourceRef + '.' + ordinal, sourceRef);
     return '〔' + ordinal + '〕' + fragment;
   }).join('');
+}
+
+export function locateExtractionEvidence(sourceRef, findMessage) {
+  const [messageRef, ordinal] = sourceRef.split('.');
+  const message = findMessage(messageRef);
+  if (!message) return;
+  const text = String(message.text);
+  if (!ordinal) return { message, text, offset: 0 };
+  const fragments = splitEvidenceFragments(text);
+  const index = Number(ordinal) - 1;
+  const fragment = fragments[index];
+  if (fragment === undefined) return;
+  const offset = fragments.slice(0, index).reduce((start, part) => start + part.length, 0);
+  return { message, text: fragment, offset };
+}
+
+/** Correct a fragment address only when its parent contains one exact occurrence. */
+export function locateEntityEvidence(sourceRef, quote, findMessage) {
+  const location = locateExtractionEvidence(sourceRef, findMessage);
+  if (location?.text.includes(quote)) return { ...location, sourceRef };
+  const [parentRef, ordinal] = sourceRef.split('.');
+  if (!ordinal) return;
+  const parent = locateExtractionEvidence(parentRef, findMessage);
+  if (!parent) return;
+  const start = parent.text.indexOf(quote);
+  if (start < 0 || parent.text.indexOf(quote, start + 1) !== -1) return;
+  let offset = 0;
+  for (const [index, text] of splitEvidenceFragments(parent.text).entries()) {
+    if (start >= offset && start + quote.length <= offset + text.length) {
+      return { message: parent.message, text, offset, sourceRef: parentRef + '.' + (index + 1) };
+    }
+    offset += text.length;
+  }
 }
 
 /** Resolve whole-message and fragment references to the same archived source. */

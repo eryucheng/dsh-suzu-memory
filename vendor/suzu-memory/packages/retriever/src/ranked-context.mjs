@@ -2,10 +2,11 @@ import { fuseCandidateLanes } from './candidate-selection.mjs';
 import { lexicalTerms } from './query.mjs';
 import { utteranceStatements } from './query-text.mjs';
 import { createSeedLexicalScorer } from './seed-routes.mjs';
-import { closedStateLabel, goalDeadlineText, stateStatusLabel } from './context-renderer.mjs';
+import { closedStateLabel, goalCalendarLabel, stateStatusLabel } from './context-renderer.mjs';
 import { hasLeadingDialogueReference, memoryWorldsCompatible, reportedStateEvidenceAvailable } from '@suzu-memory/core';
 
-const clean = value => String(value || '').normalize('NFKC').toLowerCase().trim();
+const normalize = value => String(value || '').normalize('NFKC').toLowerCase();
+const clean = value => normalize(value).trim();
 const occurrenceKey = node => [node.world_id, node.world_frame, node.subject_role, node.subject_key,
   node.kind === 'utterance' ? node.metadata?.speaker : '', node.event_date, node.event_start,
   node.valid_from, node.valid_to, node.evidence_mode, node.representation_layer, node.temporal_state,
@@ -15,7 +16,7 @@ function carriesStateFrame(state, stateView, options) {
   const closed = closedStateLabel(stateView ? stateView.closurePhase(state) : state.state_phase);
   const showsHistory = state.status !== 'superseded' || (options.historicalStatusVisible?.(state) ?? true);
   return Boolean(closed || stateStatusLabel(state, showsHistory)
-    || state.state_scope_key?.startsWith('scope:') || goalDeadlineText(state));
+    || state.state_scope_key?.startsWith('scope:') || goalCalendarLabel(state, options));
 }
 
 function verbatimReportRepresentatives(candidates, nodeById, selectable, stateView, options) {
@@ -128,7 +129,7 @@ function cosine(left, right) {
 /** Choose complete evidence units after discovery. Record limits apply here,
  * not to graph seeds; neighboring dialogue never bypasses this selection. */
 export function selectRankedContext({
-  database, agentId, candidates, eligibleMemoryIds,
+  database, repository, agentId, candidates, eligibleMemoryIds,
   preparedQuery, scoreLexical = createSeedLexicalScorer(preparedQuery), embeddingVectors = new Map(), maximum,
   stateView = null, preferredMemoryId, revisions, disputes, nodeById, allowsSource, options = {},
 }) {
@@ -177,6 +178,25 @@ export function selectRankedContext({
     }
     return features.get(node.id);
   };
+  const contentPeople = new Map();
+  function contentPeopleKey(node) {
+    if (!contentPeople.has(node.id)) {
+      const { content } = repository.listMemoryPersonSpans(node.id);
+      if (!content.length) {
+        contentPeople.set(node.id, '[]');
+      } else {
+        const normalized = normalize(node.content);
+        const leading = normalized.length - normalized.trimStart().length;
+        const end = normalized.trimEnd().length;
+        const position = offset => Math.max(0, Math.min(end, normalize(node.content.slice(0, offset)).length) - leading);
+        contentPeople.set(node.id, JSON.stringify(content.map(span =>
+          [position(span.start_utf16), position(span.end_utf16), span.entity_id])));
+      }
+    }
+    return contentPeople.get(node.id);
+  }
+  const sameBody = (node, other, left, right) => left.text && left.text === right.text
+    && contentPeopleKey(node) === contentPeopleKey(other);
   const pairedUtterance = (from, to, timeOrder) => database.prepare(`
     SELECT node.* FROM memory_edges AS edge
     JOIN memory_nodes AS node ON node.id = edge.${to} AND node.agent_id = edge.agent_id
@@ -272,7 +292,7 @@ export function selectRankedContext({
     if (similarities.has(key)) return similarities.get(key);
     const left = describe(node), right = describe(other);
     if (left.world !== right.world) return 0;
-    if (left.identityKnown && left.key === right.key && left.text && left.text === right.text) return 1;
+    if (left.identityKnown && left.key === right.key && sameBody(node, other, left, right)) return 1;
     // Related subject matter is not duplicate information. A shared source
     // is required before semantic similarity lowers a distinct fact's rank.
     const containment = Math.min(left.terms.size, right.terms.size) >= 2 ? overlap(left.terms, right.terms, Math.min) : 0;
@@ -292,54 +312,57 @@ export function selectRankedContext({
     ? [...remaining].find(unit => unit.revision ? unit.anchorId === preferredId
       : unit.predecessor ? unit.focusId === preferredId
       : unit.nodes.some(node => node.id === preferredId)) : null;
-  while (remaining.size && selected.size < maximum) {
-    let best = null;
-    for (const unit of !selected.size && preferredUnit ? [preferredUnit] : remaining) {
-      let fresh = unit.nodes.filter(node => !selected.has(node.id) && !excluded.has(node.id));
-      if (selected.size + fresh.length > maximum) fresh = fresh.filter(node => node.id === unit.focusId);
-      if (!fresh.length || (unit.predecessor && !fresh.some(node => node.id === unit.focusId))) continue;
-      const relevance = unit.predecessor || unit.revision && fresh.some(node => node.id === unit.focusId) ? unit.relevance
-        : Math.max(...fresh.map(node => relevanceById.get(node.id)
-          ?? (node.id === unit.focusId ? unit.relevance : -Infinity)));
-      if (!Number.isFinite(relevance)) continue;
-      // Redundancy only lowers nonnegative relevance. Keep equal upper
-      // bounds in the comparison so the existing tie order stays intact.
-      if (best && relevance >= 0 && relevance < best.utility) {
-        prunedComparisons++;
-        continue;
+  function rankUntil(limit) {
+    while (remaining.size && selected.size < limit) {
+      let best = null;
+      for (const unit of !selected.size && preferredUnit ? [preferredUnit] : remaining) {
+        let fresh = unit.nodes.filter(node => !selected.has(node.id) && !excluded.has(node.id));
+        if (selected.size + fresh.length > limit) fresh = fresh.filter(node => node.id === unit.focusId);
+        if (!fresh.length || (unit.predecessor && !fresh.some(node => node.id === unit.focusId))) continue;
+        const relevance = unit.predecessor || unit.revision && fresh.some(node => node.id === unit.focusId) ? unit.relevance
+          : Math.max(...fresh.map(node => relevanceById.get(node.id)
+            ?? (node.id === unit.focusId ? unit.relevance : -Infinity)));
+        if (!Number.isFinite(relevance)) continue;
+        // Redundancy only lowers nonnegative relevance. Keep equal upper
+        // bounds in the comparison so the existing tie order stays intact.
+        if (best && relevance >= 0 && relevance < best.utility) {
+          prunedComparisons++;
+          continue;
+        }
+        // Identical wording for the same holder/world adds no new information.
+        // Other overlap only lowers priority; different facts are never deleted.
+        const duplicate = !unit.versionPair && fresh.every(node => [...selected.values()].some(other => {
+          const a = describe(node), b = describe(other);
+          if (a.world !== b.world || !sameBody(node, other, a, b)) return false;
+          const sameHolder = node.subject_role !== 'unknown' && node.subject_role === other.subject_role && node.subject_key === other.subject_key;
+          if (sameHolder && quotedByState(other, node)) return !carriesStateFrame(node, stateView, options);
+          return a.identityKnown && a.key === b.key || sameHolder && quotedByState(node, other)
+            || (node.metadata?.stateEvidence || node.metadata?.preferenceEvidence)
+            && (other.metadata?.stateEvidence || other.metadata?.preferenceEvidence)
+            && overlap(...coverage.sourcesFor([node.id, other.id])) === 1;
+        }));
+        if (duplicate) continue;
+        const redundancy = fresh.reduce((sum, node) => sum + Math.max(0,
+          ...[...selected.values()].map(other => similarity(node, other))), 0) / fresh.length;
+        const utility = relevance * (1 - redundancy / 2) * sourcePressure(fresh);
+        if (!best || utility > best.utility) best = { unit, fresh, relevance, redundancy, utility };
       }
-      // Identical wording for the same holder/world adds no new information.
-      // Other overlap only lowers priority; different facts are never deleted.
-      const duplicate = !unit.versionPair && fresh.every(node => [...selected.values()].some(other => {
-        const a = describe(node), b = describe(other);
-        if (!a.text || a.text !== b.text || a.world !== b.world) return false;
-        const sameHolder = node.subject_role !== 'unknown' && node.subject_role === other.subject_role && node.subject_key === other.subject_key;
-        if (sameHolder && quotedByState(other, node)) return !carriesStateFrame(node, stateView, options);
-        return a.identityKnown && a.key === b.key || sameHolder && quotedByState(node, other)
-          || (node.metadata?.stateEvidence || node.metadata?.preferenceEvidence)
-          && (other.metadata?.stateEvidence || other.metadata?.preferenceEvidence)
-          && overlap(...coverage.sourcesFor([node.id, other.id])) === 1;
-      }));
-      if (duplicate) continue;
-      const redundancy = fresh.reduce((sum, node) => sum + Math.max(0,
-        ...[...selected.values()].map(other => similarity(node, other))), 0) / fresh.length;
-      const utility = relevance * (1 - redundancy / 2) * sourcePressure(fresh);
-      if (!best || utility > best.utility) best = { unit, fresh, relevance, redundancy, utility };
+      if (!best) break;
+      remaining.delete(best.unit);
+      for (const node of best.fresh) selected.set(node.id, node);
+      const { revision, anchorId } = best.unit;
+      decisions.push({ memoryIds: best.fresh.map(node => node.id), relevance: best.relevance,
+        redundancy: best.redundancy, utility: best.utility,
+        ...(revision && best.fresh.some(node => node.id === revision.node.id) && {
+          revision: { anchorMemoryId: anchorId, memoryId: revision.node.id, edges: revision.path },
+        }) });
     }
-    if (!best) break;
-    remaining.delete(best.unit);
-    for (const node of best.fresh) selected.set(node.id, node);
-    const { revision, anchorId } = best.unit;
-    decisions.push({ memoryIds: best.fresh.map(node => node.id), relevance: best.relevance,
-      redundancy: best.redundancy, utility: best.utility,
-      ...(revision && best.fresh.some(node => node.id === revision.node.id) && {
-        revision: { anchorMemoryId: anchorId, memoryId: revision.node.id, edges: revision.path },
-      }) });
+    return { nodes: [...selected.values()], audit: {
+      candidateCount: pool.length, unitCount: units.length, selectedRecordCount: selected.size,
+      coverageQueries: coverage.stats.queries, coverageEdgeRows: coverage.stats.edgeRows, coverageSourceRows: coverage.stats.sourceRows,
+      coverageMemoryCount: coverage.direct.size, coverageRootCount: coverage.resolved.size, prunedComparisons,
+      replyLookupCount: replyReads.size, replyRows, decisions: [...decisions],
+    } };
   }
-  return { nodes: [...selected.values()], audit: {
-    candidateCount: pool.length, unitCount: units.length, selectedRecordCount: selected.size,
-    coverageQueries: coverage.stats.queries, coverageEdgeRows: coverage.stats.edgeRows, coverageSourceRows: coverage.stats.sourceRows,
-    coverageMemoryCount: coverage.direct.size, coverageRootCount: coverage.resolved.size, prunedComparisons,
-    replyLookupCount: replyReads.size, replyRows, decisions,
-  } };
+  return { ...rankUntil(maximum), rankUntil };
 }

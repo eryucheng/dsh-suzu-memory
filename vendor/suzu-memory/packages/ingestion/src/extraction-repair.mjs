@@ -2,13 +2,13 @@ import { createExtractionEntityHintReader } from './extraction-entity-hints.mjs'
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
-  inspectGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor, resolveExtractionSpeaker,
+  inspectDecodedLongTermExtraction, decodeLongTermExtractionOutput, extractionEntityScope, extractionEntityDeclarationsFor, resolveExtractionSpeaker,
   extractionRepairModelSchema, readExtractionRepairResponse, decodeExtractionRepairOutput,
   parseExtractionRepairResultEnvelope, parseExtractionEntities, extractionOutputLanguage,
   extractionContextLanguage, createExtractionPersonModel, collectExtractionActors, mapExtractionDraft,
-  RELATIONSHIP_JUDGMENT_GUIDANCE } from '@suzu-memory/extraction';
+  relationshipJudgmentGuidance, formatExtractionEvidence } from '@suzu-memory/extraction';
 import { assertEventSourceExecutionCurrent, DEFAULT_MEMORY_TIME_ZONE, sourceCalendarTimeKnown,
-  countModelTokens, fitModelRequestBatch, modelRequestTokenBudget, splitModelRequestItems, modelRequestFailureKind, resolveModelOutput, personModelTable, PERSON_MODEL_TEXT_INSTRUCTION } from '@suzu-memory/core';
+  countModelTokens, fitModelRequestBatch, modelRequestTokenBudget, splitModelRequestItems, modelRequestFailureKind, resolveModelOutput, personModelTable, personModelTextInstruction } from '@suzu-memory/core';
 
 const MAXIMUM_REPAIR_ATTEMPTS = 3;
 const clean = value => String(value ?? '').trim();
@@ -16,7 +16,9 @@ const clean = value => String(value ?? '').trim();
 export async function requestExtractionOutput(generator, request) {
   try {
     const receipt = await generator(request);
-    return { generation: { ...receipt, output: resolveModelOutput(request, receipt) } };
+    // The task reader parses or recovers text before decoding its fields.
+    const output = typeof receipt?.output === 'string' ? receipt.output : resolveModelOutput(request, receipt);
+    return { generation: { ...receipt, output } };
   } catch (error) {
     if (!['MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT', 'MEMORY_OUTPUT_INVALID'].includes(error?.code)
       || !Object.hasOwn(error, 'rawOutput')) throw error;
@@ -30,13 +32,27 @@ function memoryDraft(memories, entities) {
   return { memories, entities };
 }
 
+function restoreSavedCalendarPoint(point) {
+  if (!Number.isInteger(point?.offset) || !['day', 'week', 'month', 'year'].includes(point.unit)) return point;
+  const { unit, offset, ...fields } = point;
+  return { ...fields, offset: `${offset}${unit}` };
+}
+
+function restoreSavedCalendarTime(memory) {
+  const time = restoreSavedCalendarPoint(memory?.time);
+  const through = restoreSavedCalendarPoint(time?.through);
+  if (time === memory?.time && through === time?.through) return memory;
+  return { ...memory, time: { ...time, ...(through && { through }) } };
+}
+
 // Older saved tasks put the candidate directly on the task item.
-function repairCandidate(item) {
+function repairCandidate(item, resumeSavedDrafts) {
   const evidenceSourceRefs = item.evidenceSourceRefs ?? item.candidate?.sourceRefs;
   const stored = item.draft ?? (Object.hasOwn(item, 'rawOutput')
     ? { rebuildFromEvidence: true }
     : memoryDraft([item.candidate], item.entities));
   const { rawOutput, partial, ...draft } = stored;
+  if (resumeSavedDrafts && Array.isArray(draft.memories)) draft.memories = draft.memories.map(restoreSavedCalendarTime);
   return {
     index: item.index,
     evidenceSourceRefs: Array.isArray(evidenceSourceRefs) ? evidenceSourceRefs : [],
@@ -44,6 +60,7 @@ function repairCandidate(item) {
     reason: item.reason,
     ...(item.repairField ? { repairField: item.repairField } : {}),
     ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}),
+    ...(item.repairStatus === 'pending' ? { repairStatus: 'pending' } : {}),
     ...(item.acceptedMemories?.length ? { acceptedMemories: item.acceptedMemories } : {}),
   };
 }
@@ -150,17 +167,19 @@ export async function repairExtractionCandidates({ state, generator, repository,
   const owner = participants.find(person => person.actorRole === 'agent');
   const user = participants.find(person => person.actorRole === 'user');
   const agentId = state.agentId || owner?.actorKey || 'agent';
-  const preparePeople = (messages, contextWindows) => {
-    const all = [...messages, ...contextWindows.flatMap(window => [...window.previousContextMessages, ...window.continuationGuidanceMessages])];
+  const preparePeople = (messages, contextWindows, language = extractionContextLanguage(messages)) => {
+    const all = [...messages, ...contextWindows.flatMap(window =>
+      [...window.previousContextMessages, ...window.continuationGuidanceMessages]
+        .map(message => ({ ...message, archiveWindowId: window.id })))];
     const actors = collectExtractionActors(all, { agentId, companionId: owner?.actorKey, companionName: owner?.name,
       primaryUserId: user?.actorKey, primaryUserName: user?.name });
     const readEntityHints = repository && createExtractionEntityHintReader(repository, agentId);
-    return { actors, personModel: createExtractionPersonModel(repository, agentId, all, actors, readEntityHints) };
+    return { actors, personModel: createExtractionPersonModel(repository, agentId, all, actors, readEntityHints, language) };
   };
   const sourceMessage = (message, personModel, actors, { includeRef = true, includeWindow = false } = {}) => ({
     ...(includeRef ? { ref: message.memoryRef } : {}),
     ...(includeWindow && message.archiveWindowLabel ? { window: message.archiveWindowLabel } : {}),
-    speaker: personModel.reference(resolveExtractionSpeaker(message, actors)) || message.speaker,
+    speaker: personModel.reference(resolveExtractionSpeaker(message, actors), message) || message.speaker,
     timestamp: message.timestamp,
     ...(message.knownAt && message.knownAt !== message.occurredAt
       && sourceCalendarTimeKnown({ ...message, metadata: message.sourceMetadata || message.metadata }) ? { knownAt: message.knownAt } : {}),
@@ -170,7 +189,10 @@ export async function repairExtractionCandidates({ state, generator, repository,
   const declarations = new Map(parseExtractionEntities(state.entities).map(entity => [entity.ref, entity]));
   const entityScope = state.entityScope || extractionEntityScope(sources);
   const alreadyValid = initialMemories.map(acceptedMemory);
-  const candidates = state.candidates.map(repairCandidate).map(item => ({ ...item, draft: mapExtractionDraft(item.draft, null) }));
+  const candidates = state.candidates.map(value => {
+    const item = repairCandidate(value, resumeSavedDrafts);
+    return { ...item, draft: mapExtractionDraft(item.draft, null) };
+  });
   const windowsByIndex = repairSourceWindows(candidates, sources);
   const windowByRef = new Map(sources.map(message => [message.memoryRef, clean(message.archiveWindowId)]));
   const acceptedFingerprints = new Set([...(state.acceptedFingerprints || []), ...alreadyValid.map(memory => memory.fingerprint)]);
@@ -207,20 +229,17 @@ export async function repairExtractionCandidates({ state, generator, repository,
   };
   let returnedCount = 0, recoveredCount = 0;
   let sourceInvalidated = false;
-  const resolveDraft = (item, previousDraft, packet) => {
-    if (!item.draft.memories?.length) return new Error(item.reason);
-    const selected = selectMaterial([item]);
-    const { actors, personModel } = packet || preparePeople(selected.messages, selected.contextWindows);
-    const draft = packet ? item.draft : mapExtractionDraft(item.draft, personModel, { toWire: true });
-    const { output, entities, failures, validationError, rawRemainder } = inspectGeneratedLongTermExtraction(draft,
-      { messages: selected.messages, timeZone, participants: actors, personModel, agentId, entityScope,
-        discardLegacyTimeEvidence: true, requireRelationshipJudgment: state.requireRelationshipJudgment }, declarations);
-    item.draft = mapExtractionDraft(draft, personModel);
+  // Older saved drafts can still contain legacy time or evidence fields.
+  const decodeSavedDraft = (draft, messages) => decodeLongTermExtractionOutput(draft, { messages, timeZone, discardLegacyTimeEvidence: true });
+  const resolveDraft = (item, draft, previousDraft, { messages, actors, personModel }) => {
+    const { output, entities, failures, validationError } = inspectDecodedLongTermExtraction(draft,
+      { messages, timeZone, participants: actors, personModel, agentId, entityScope, promptLanguage: personModel.language,
+        requireRelationshipJudgment: state.requireRelationshipJudgment }, declarations);
     if (!output) return validationError;
     const { memories } = output;
     const confirmedEntities = memories.flatMap(memory => memory.entityMentions || []);
     for (const { ref, kind, name, aliases, evidence } of confirmedEntities) {
-      const anchor = evidence && { sourceRef: evidence.sourceRef, quote: evidence.quote };
+      const anchor = evidence && { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote };
       declarations.set(ref, { ref, kind, name, aliases, ...(anchor && { evidence: anchor }) });
     }
     const before = repaired.length;
@@ -235,22 +254,18 @@ export async function repairExtractionCandidates({ state, generator, repository,
       }
       item.acceptedMemories = [...accepted.values()];
     }
-    const remainingRaw = Boolean(rawRemainder);
-    if (previousDraft && memories.length && repaired.length === before && !failures.length && !remainingRaw) {
+    if (previousDraft && memories.length && repaired.length === before && !failures.length) {
       item.draft = previousDraft;
       return Object.assign(new Error('Repair returned only memories already retained from this candidate.'),
         { code: 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' });
     }
-    if (failures.length || remainingRaw) {
-      const unresolved = failures.map(({ candidate }) => candidate);
-      const confirmedRefs = new Set(confirmedEntities.map(entity => entity.ref));
-      if (memories.length || remainingRaw) {
-        item.draft = {
-          ...(unresolved.length ? mapExtractionDraft(memoryDraft(unresolved, extractionEntityDeclarationsFor(unresolved, entities, confirmedRefs)), personModel) : {}),
-          ...(remainingRaw ? { rebuildFromEvidence: true } : {}),
-        };
+    if (failures.length) {
+      if (memories.length) {
+        const unresolved = failures.map(({ candidate }) => candidate);
+        const confirmedRefs = new Set(confirmedEntities.map(entity => entity.ref));
+        item.draft = mapExtractionDraft(memoryDraft(unresolved, extractionEntityDeclarationsFor(unresolved, entities, confirmedRefs)), personModel);
       }
-      if (remainingRaw || failures.length !== 1 || failures[0].error.repairField !== item.repairField) delete item.repairField;
+      if (failures.length !== 1 || failures[0].error.repairField !== item.repairField) delete item.repairField;
       return validationError || new Error(item.reason);
     }
     recoveredCount++;
@@ -258,14 +273,19 @@ export async function repairExtractionCandidates({ state, generator, repository,
   };
   if (resumeSavedDrafts) {
     for (const item of candidates) {
-      const previous = item.draft;
-      const error = resolveDraft(item);
-      if (error && (previous.memories?.length || item.draft !== previous)) item.reason = clean(error.message);
+      if (item.repairStatus === 'pending' || !item.draft.memories?.length) continue;
+      const { messages, contextWindows } = selectMaterial([item]);
+      const packet = preparePeople(messages, contextWindows);
+      const saved = mapExtractionDraft(item.draft, packet.personModel, { toWire: true });
+      const error = resolveDraft(item, decodeSavedDraft(saved, messages), undefined, { messages, ...packet });
+      if (error) item.reason = clean(error.message);
     }
   }
   const prepareBatch = (current, checkedMaterial, inputEntities) => {
     const { messages, contextWindows } = selectMaterial(current, checkedMaterial);
-    const { actors, personModel } = preparePeople(messages, contextWindows);
+    const language = extractionContextLanguage(messages);
+    const instruction = (zh, en) => language === 'en' ? en : zh;
+    const { actors, personModel } = preparePeople(messages, contextWindows, language);
     const visibleRefs = new Set(messages.map(message => message.memoryRef));
     const multipleWindows = new Set(messages.map(message => clean(message.archiveWindowId))).size > 1;
     const evidenceOnly = current.every(repairsEvidenceOnly);
@@ -289,50 +309,73 @@ export async function repairExtractionCandidates({ state, generator, repository,
         ...(acceptedMemories.length ? { acceptedMemories } : {}),
         ...(item.responseFeedback ? { responseFeedback: item.responseFeedback } : {}) };
     });
+    const sourceMessages = messages.map(message => sourceMessage(message, personModel, actors, { includeWindow: multipleWindows }));
+    const input = { outputLanguage: extractionOutputLanguage(language),
+      timeZone, memoryOwner: personModel.reference(actors.find(person => person.actorRole === 'agent')) || '',
+      ...(inputEntities.size ? { entities: [...inputEntities.values()] } : {}),
+      candidates: drafts,
+      sourceMessages,
+      ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({
+        ...(multipleWindows ? { window: window.label } : {}),
+        previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+        continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
+      })) } : {}),
+      ...personModelTable(personModel),
+      ...(sameNameCandidates.length && { sameNameCandidates }),
+      ...(relationshipCandidates.length && { relationshipCandidates }),
+    };
     return { messages, contextWindows, actors, personModel,
       estimatedOutputTokens: 32 + drafts.reduce((total, { draft, repairField }) => total
         + (repairField ? 96 : Math.max(384, countModelTokens(JSON.stringify(draft)) + 128)), 0),
       request: {
-        input: JSON.stringify({ outputLanguage: extractionOutputLanguage(extractionContextLanguage(messages)),
-          timeZone, memoryOwner: personModel.reference(actors.find(person => person.actorRole === 'agent')) || '',
-          ...(inputEntities.size ? { entities: [...inputEntities.values()] } : {}),
-          candidates: drafts,
-          sourceMessages: messages.map(message => sourceMessage(message, personModel, actors, { includeWindow: multipleWindows })),
-          ...(contextWindows.length ? { contextWindows: contextWindows.map(window => ({
-            ...(multipleWindows ? { window: window.label } : {}),
-            previousContextMessages: window.previousContextMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
-            continuationGuidanceMessages: window.continuationGuidanceMessages.map(message => sourceMessage(message, personModel, actors, { includeRef: false })),
-          })) } : {}),
-          ...personModelTable(personModel),
-          ...(sameNameCandidates.length && { sameNameCandidates }),
-          ...(relationshipCandidates.length && { relationshipCandidates }),
-        }),
-        systemPrompt: evidenceOnly ? [
-          '为每个 candidateIndex 从 sourceMessages 选出支持整条记忆的原话编号，返回 repaired 和 sourceRefs。只返回编号，不重写记忆或补充事实。',
-          ...(multipleWindows ? ['引用候选 sourceWindows 内同一窗口的原话。'] : []),
-          '缺少支持整条记忆的原话时返回 rejected 和原因。依据尚不确定时返回 pending 和原因。',
-        ].join('\n') : [
-          '根据 validationError 和 Schema 修复每份草稿。每个 candidateIndex 返回一项结果。',
-          '修复成功时用 repaired 返回修好的记忆。仅在没有可保留且有原话依据的记忆时用 rejected 并说明原因。问题仍未解决时用 pending 并说明原因。',
-          '只修改解决报错和保持相关字段一致所需的字段。保留有依据的事实、人物和日期，以及原话中的否定、不确定性和适用条件。删除缺乏依据的细节，保留有原话依据的经历。',
-          '用 sourceRefs 引用 sourceMessages 中支持本条记忆的原话。',
-          ...(hasEvidenceRepair ? ['候选有 repairField 时，只返回该字段和结果状态。原话需要支持整条草稿。'] : []),
-          ...(multipleWindows ? ['使用候选 sourceWindows 内的原话，每条记忆只引用同一窗口。'] : []),
-           '按 time 的字段说明填写相对日期。正文保留原话的时间说法和精度。仅有截止、多个备选日期或换算基准不明时，time 填 null。',
-          'draft.memories 是当前待修的一组记忆，draft.entities 是随附的实体声明。需要时将独立事实拆成多条记忆。返回整组修复结果，保留已有的正确字段和所有有依据的拆分条目。',
-          ...(drafts.some(item => item.acceptedMemories) ? ['acceptedMemories 是已保留的拆分记忆。返回 draft 中仍待修且尚未保留的事实。'] : []),
-          ...(current.some(item => item.draft.rebuildFromEvidence) ? [
+        input: JSON.stringify(input),
+        ...(!evidenceOnly && { modelInput: JSON.stringify({ ...input, sourceMessages: sourceMessages.map(message => ({
+          ...message, text: formatExtractionEvidence(message.text, message.ref),
+        })) }) }),
+        promptLanguage: language,
+        systemPrompt: (evidenceOnly ? [
+          instruction('为每个 candidateIndex 从 sourceMessages 选出支持整条记忆的原话编号，返回 repaired 和 sourceRefs。只返回编号，不重写记忆或补充事实。',
+            'For each candidateIndex, select sourceMessages that support the entire memory and return repaired with sourceRefs. Return references only.'),
+          multipleWindows && instruction('引用候选 sourceWindows 内同一窗口的原话。',
+            'Select evidence from one window listed in the candidate’s sourceWindows.'),
+          instruction('缺少支持整条记忆的原话时返回 rejected 和原因。依据尚不确定时返回 pending 和原因。',
+            'Return rejected with a reason if the evidence does not support the entire memory. Use pending with a reason if support remains uncertain.'),
+        ] : [
+          instruction('根据 validationError 和输出契约修复草稿，每个 candidateIndex 返回一项。',
+            'Repair each draft using validationError and the output contract. Return one result per candidateIndex.'),
+          instruction('修复成功时用 repaired 返回修好的记忆。仅在没有可保留且有原话依据的记忆时用 rejected 并说明原因。问题仍未解决时用 pending 并说明原因。',
+            'Use repaired for supported memories that have been fixed, rejected with a reason when no supported memory remains, and pending with a reason when the problem is unresolved.'),
+          instruction('只修改解决报错和保持相关字段一致所需的字段。保留有依据的事实、人物和日期，以及原话中的否定、不确定性和适用条件。删除缺乏依据的细节，保留有原话依据的经历。',
+            'Change only the fields needed to resolve the error and keep related fields consistent. Preserve supported facts, people, dates, negation, uncertainty, and conditions. Omit unsupported details and keep experiences supported by the source.'),
+          instruction('用 sourceRefs 引用 sourceMessages 中支持本条记忆的原话。',
+            'Use sourceRefs for the messages in sourceMessages that support the memory.'),
+          hasEvidenceRepair && instruction('候选有 repairField 时，只返回该字段和结果状态。原话需要支持整条草稿。',
+            'When repairField is present, return that field and the status. The selected evidence must support the entire draft.'),
+          multipleWindows && instruction('使用候选 sourceWindows 内的原话，每条记忆只引用同一窗口。',
+            'Cite one window listed in the candidate’s sourceWindows per memory.'),
+          instruction('事项日期、截止日和可换算的相对日期写入 time，发言当天用 0day，前一天用 -1day。正文保留「之前」「最晚」及无法结构化的频率或条件。有多个备选日期或基准不明时，time 填 null。',
+            'Put event dates, deadlines, and resolvable relative dates in time. Use 0day for the message date and -1day for the day before. Keep meanings like “before” or “by” and any remaining frequency or conditions in content. Use null for alternative dates or an unknown anchor.'),
+          instruction('draft.memories 是当前待修的一组记忆，draft.entities 是随附的实体声明。需要时将独立事实拆成多条记忆。返回整组修复结果，保留已有的正确字段和所有有依据的拆分条目。',
+            'Use draft.memories for the input group and draft.entities for its declarations. Return the whole supported group in the result’s memories array. Split independent facts as needed and preserve correct fields.'),
+          drafts.some(item => item.acceptedMemories) && instruction('acceptedMemories 是已保留的拆分记忆。返回 draft 中仍待修且尚未保留的事实。',
+            'acceptedMemories lists entries already retained. Return the remaining facts from this draft that still need repair.'),
+          current.some(item => item.draft.rebuildFromEvidence) && instruction(
             'draft.rebuildFromEvidence 为 true 时，从该候选的原话重新提取有依据的事项结果、实际进展和人物事实。',
-          ] : []),
-          ...(current.some(item => item.responseFeedback) ? ['responseFeedback 补充说明回包问题或待解决点。'] : []),
-          PERSON_MODEL_TEXT_INSTRUCTION,
-          ...(sameNameCandidates.length ? ['按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。'] : []),
-          RELATIONSHIP_JUDGMENT_GUIDANCE,
-          '同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 抄姓名或称谓。正文用该姓名或称谓，结构化人物字段用 E 编号。',
-          ...(contextWindows.length ? ['使用只读的 contextWindows 理解指代。'] : []),
-        ].join('\n'),
+            'When draft.rebuildFromEvidence is true, extract supported outcomes, concrete progress and facts about people directly from the candidate’s sourceMessages.'),
+          current.some(item => item.responseFeedback) && instruction('responseFeedback 补充说明回包问题或待解决点。',
+            'Use responseFeedback for remaining response issues.'),
+          personModelTextInstruction(language),
+          sameNameCandidates.length && instruction('按 sameNameCandidates 对应的原话和人物关系选择 P 编号。归属未明时，正文保留字面称呼，人物字段填写 name。',
+            'Use the evidence and relationships for sameNameCandidates to choose a P reference. If uncertain, keep the literal name in prose and use name in the person field.'),
+          state.requireRelationshipJudgment && relationshipJudgmentGuidance(language),
+          instruction('P 编号取自主证据所在窗口及其提供的上下文，按人物所属世界使用。现实对话里的梦境、假设和故事按叙事世界记录，其中的现实来源人物用该窗口的 P 编号，新角色按原话声明。',
+            'Use P references from the primary evidence window and its supplied context, in the world each person belongs to. Keep the world of a dream, hypothetical, or story told in real dialogue. Use that window’s P references for the real people in the source and declare new characters from the quoted evidence.'),
+          instruction('同一窗口内沿用 entities 中的 E 编号。新人物的 evidence 引用姓名或称谓所在消息，quote 逐字抄写。重名或重复出现时，用 M0042.2 这样的片段编号及包含姓名或称谓的唯一短引文。正文用姓名或称谓，结构化人物字段用 E 编号。',
+            'Reuse E references from entities in the same window. Cite the source of a new person’s name or form of address and quote it verbatim. For repeated names or forms of address, use a fragment such as M0042.2 with a unique short quotation containing the name. Use the name in prose and the E reference in structured person fields.'),
+          contextWindows.length && instruction('使用只读的 contextWindows 理解指代。', 'Use contextWindows to resolve references.'),
+        ]).filter(Boolean).join('\n'),
         schema: LONG_TERM_EXTRACTION_REPAIR_SCHEMA,
-        modelSchema: extractionRepairModelSchema(evidenceOnly ? 'evidence' : hasEvidenceRepair ? 'mixed' : 'drafts'),
+        modelSchema: extractionRepairModelSchema(evidenceOnly ? 'evidence' : hasEvidenceRepair ? 'mixed' : 'drafts', language),
         schemaName: 'long-term-memory-extraction-repair-v5',
         timeZone,
         decodeOutput: output => decodeExtractionRepairOutput(output, { messages, timeZone }),
@@ -410,6 +453,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
     let output;
     try {
       output = readExtractionRepairResponse(response.output);
+      if (decodeError || typeof response.output === 'string') output = resolveModelOutput(request, { ...response, output });
     } catch (error) {
       const reason = clean((decodeError || error).message);
       for (const item of current) item.responseFeedback = reason;
@@ -438,6 +482,7 @@ export async function repairExtractionCandidates({ state, generator, repository,
         continue;
       }
       if (envelope.status === 'pending') {
+        item.repairStatus = 'pending';
         recordCandidateFailure(item, envelope.reason);
         continue;
       }
@@ -447,7 +492,8 @@ export async function repairExtractionCandidates({ state, generator, repository,
         continue;
       }
       const previousDraft = item.draft;
-      if (repairsEvidenceOnly(item)) {
+      const evidenceOnly = repairsEvidenceOnly(item);
+      if (evidenceOnly) {
         const sourceRefs = envelope.sourceRefs ?? (envelope.memories?.length === 1 ? envelope.memories[0].sourceRefs : null);
         if (!sourceRefs) {
           recordCandidateFailure(item, 'Extraction evidence repair requires sourceRefs for the existing draft.');
@@ -463,7 +509,13 @@ export async function repairExtractionCandidates({ state, generator, repository,
         item.draft = nextRepairDraft(item, envelope.memories, output.entities, inputEntities);
       }
       delete item.responseFeedback;
-      const error = resolveDraft(item, previousDraft, { actors, personModel });
+      delete item.repairStatus;
+      const selected = selectMaterial([item]);
+      const draft = item.draft;
+      item.draft = mapExtractionDraft(draft, personModel);
+      // A new citation can also supply the calendar anchor for an older saved draft.
+      const decoded = evidenceOnly && resumeSavedDrafts ? decodeSavedDraft(draft, selected.messages) : draft;
+      const error = resolveDraft(item, decoded, previousDraft, { messages: selected.messages, actors, personModel });
       if (error) recordCandidateFailure(item, clean(error.message),
         error.code === 'MEMORY_EXTRACTION_REPAIR_ALREADY_RETAINED' ? 'responseFeedback' : 'reason');
     }

@@ -11,17 +11,62 @@ import { retrieveMemories, closeRetrievalWorker, DEFAULT_RETRIEVAL_OPTIONS } fro
 const record = (id, text = id) => ({ memoryId: id, text: `记忆编号：${id}\n${text}` });
 const reply = records => ({ status: records.length ? 'ready' : 'no-match', records });
 
+test('model search exposes a compact flat contract and accepts legacy and loose time arguments', async t => {
+  const requests = [];
+  const session = createMemorySearchSession({ language: 'en', maximumSearches: Infinity,
+    persistTrace: true, searchOptions: { now: '2026-09-22T10:00:00Z' }, memory: { search(query, options) {
+      requests.push({ query, ...options });
+      return reply([]);
+    } } });
+  t.after(() => session.close());
+  const { parameters } = session.tool;
+  assert.deepEqual(parameters.required, ['query']);
+  assert.deepEqual(Object.keys(parameters.properties).sort(), ['anchors', 'date', 'limit', 'offset', 'order', 'personRefs', 'query', 'topic']);
+  assert.ok(JSON.stringify([{ type: 'function', function: session.tool }]).length < 1300);
+  const query = 'Museum visits';
+  await session.execute({ query, date: ' 2023-05 .. 2023-07 ', topic: '', order: 'recent', limit: '4', extra: true });
+  await session.execute({ query, time: { offset: '1week', weekday: '3', through: { offset: '1week', weekday: 5 } } });
+  await session.execute({ query, order: 'latest', topic: 'museum', personRefs: ['m1'] });
+  await session.execute({ query, time: { topic: 'museum' } });
+  await session.execute({ query });
+  assert.deepEqual(requests.map(request => request.time), [
+    { date: '2023-05-01', through: { date: '2023-07-31' }, topic: '' },
+    { date: '2026-09-30', through: { date: '2026-10-02' }, topic: undefined },
+    { order: 'latest', topic: 'museum' },
+    undefined,
+  ]);
+  assert.equal(requests[0].options.maximumContextMemories, 4);
+  assert.deepEqual(requests[2].personEntityIds, []);
+  assert.deepEqual(requests.map(request => request.options.strictCalendar), [true, true, true, false]);
+  assert.ok(requests.every(request => request.persistTrace && !request.reactivate));
+  await assert.rejects(session.execute({ query, date: '2023-02-31' }), { code: 'INVALID_MEMORY_QUERY' });
+  await assert.rejects(session.execute({ query: '  ' }), { code: 'INVALID_MEMORY_QUERY' });
+});
+
+test('extra valid anchors are capped after deduplication and a single reference is accepted', async t => {
+  const captured = [];
+  const session = createMemorySearchSession({ memory: { search(query, { anchors }) {
+    captured.push(anchors);
+    return reply(query === 'first' ? ['first', 'second', 'third', 'fourth'].map(id => record(id)) : []);
+  } } });
+  t.after(() => session.close());
+  await session.execute({ query: 'first' });
+  await session.execute({ query: 'linked', anchors: ['m1', ' m1 ', 'm2', 'm3', 'm4'] });
+  await session.execute({ query: 'one link', anchors: 'm4' });
+  assert.deepEqual(captured, [[], ['first', 'second', 'third'], ['fourth']]);
+});
+
 test('calendar arguments distinguish concurrent searches for the same topic', async t => {
-  const memory = { search(_query, { time }) { return reply([record(String(time.day))]); } };
-  const session = createMemorySearchSession({ memory });
+  const memory = { search(_query, { time }) { return reply([record(time.date)]); } };
+  const session = createMemorySearchSession({ memory, searchOptions: { now: '2026-09-22T10:00:00Z' } });
   t.after(() => session.close());
   const query = '施工合同';
   const results = await Promise.all([
-    session.execute({ query, time: { unit: 'month', offset: 1, day: 15, topic: query } }),
-    session.execute({ query, time: { unit: 'month', offset: 1, day: 16, topic: query } }),
-    session.execute({ query, time: { topic: query, day: 15, offset: 1, unit: 'month' } }),
+    session.execute({ query, time: { offset: '1month', day: 15, topic: query } }),
+    session.execute({ query, time: { offset: '1month', day: 16, topic: query } }),
+    session.execute({ query, time: { topic: query, day: 15, offset: '1month' } }),
   ]);
-  assert.deepEqual(results.flatMap(result => result.memoryIds).sort(), ['15', '16']);
+  assert.deepEqual(results.flatMap(result => result.memoryIds).sort(), ['2026-10-15', '2026-10-16']);
   assert.equal(session.stats.searches, 2);
   assert.equal(session.stats.duplicateQueries, 1);
 });
@@ -52,6 +97,46 @@ test('search continuation delivers an explanation and its scope with a stable me
   }
   assert.ok(pages.length > 1); assert.equal(versions.size, 1);
   assert.ok(pages.join('').includes(`决策理由（${scope}）：${rationale}`));
+});
+
+test('a dated event can be followed to its quotation from a different day', async t => {
+  const root = createTestDirectory(path.join(os.tmpdir(), 'memory-dated-event-'));
+  const databasePath = path.join(root, 'memory.db');
+  const agentId = 'test', database = closeAfterTests(openMemoryDatabase(databasePath));
+  const repository = new MemoryRepository(database);
+  const statement = 'My mom and I cooked dinner last night. We made dumplings.';
+  const reportedAt = '2023-05-04T07:18:00.015Z';
+  const worldId = 'story', worldFrame = 'fictional';
+  const source = repository.upsertSource({ agentId, sourceKind: 'conversation', externalId: 'dinner',
+    content: statement, occurredAt: reportedAt, worldId, worldFrame });
+  repository.upsertMemory({ id: 'dinner', agentId, kind: 'event', layer: 'episodic', worldId, worldFrame, reality: 'fictional',
+    content: 'Maria and her mom cooked dinner together last night.', eventDate: '2023-05-03',
+    knownAt: '2023-05-01T08:00:00Z', metadata: { eventTimeSourceId: source.id } });
+  repository.upsertMemory({ id: 'quotation', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame, reality: 'real',
+    content: statement, eventStart: reportedAt, metadata: { speaker: 'Maria' } });
+  repository.upsertMemory({ id: 'other', agentId, kind: 'utterance', layer: 'evidence', worldId, worldFrame,
+    content: 'My brother and I cooked dinner tonight.', eventStart: reportedAt });
+  repository.linkSource('dinner', source.id);
+  repository.linkSource('quotation', source.id, 'verbatim');
+  repository.upsertEdge({ agentId, fromMemoryId: 'dinner', toMemoryId: 'quotation', relation: 'supported_by', weight: 1 });
+  database.close();
+  const memory = { search(query, { anchors, time, options }) {
+    return retrieveMemories({ databasePath, agentId, query, time, anchorMemoryIds: anchors,
+      world: { id: worldId, frame: worldFrame },
+      options: { ...options, execution: 'inline' } });
+  } };
+  const session = createMemorySearchSession({ memory, language: 'en' });
+  t.after(() => session.close());
+  const args = { query: 'cooked dinner', time: { date: '2023-05-03' } };
+  const first = await session.execute(args);
+  assert.deepEqual(first.memoryIds, ['dinner']);
+  assert.match(first.text, /\[Event date: 2023-05-03\]/u);
+  assert.match(first.text, /Source message date: 2023-05-04\n.*last night/u);
+  assert.doesNotMatch(first.text, /2023-05-01|Reported at/u);
+  const second = await session.execute({ ...args, anchors: ['m1'] });
+  assert.deepEqual(second.memoryIds, ['quotation']);
+  assert.ok(second.text.includes(statement));
+  assert.match(second.text, /2023-05-04[^\n]*Maria/u);
 });
 
 test('native searches continue unread text with stable references and exclude only completed records', async t => {

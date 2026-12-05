@@ -1,18 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertEventSourceExecutionCurrent, executionEventSourceView, appliedReportedStateMemory, dateKeyInTimeZone, eventGoalEvidenceIsCurrent, isStateAnalysisTargetComplete, ROOT_STATE_SCOPE_KEY,
-  materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
+  isPreferenceBehaviorObservation, materializeStateEvidenceMemory, memoryWorldScope, memoryWorldsCompatible,
   PreferenceStateValidationError } from '@suzu-memory/core';
 import { resolveExtractedCandidateIdentity, fallbackStateAnalysisToProvisionalReview } from '@suzu-memory/extraction';
 import { syncMemoryEmbeddings } from '@suzu-memory/embedding-indexer';
 import { STATE_FAMILY_POLICY, stateJudgmentLayer } from './state-family-policy.mjs';
-import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior, preferenceObservationProof } from './preference-snapshot.mjs';
+import { buildPreferenceEvidenceSnapshot, currentPreferenceBehavior } from './preference-snapshot.mjs';
 import { analysisSourceMaterial } from './source-material.mjs';
 import { isStateAnalysisBudgetError } from './request-budget.mjs';
 import { prepareStateMemoryCandidates, bindStateJudgmentTarget, stateCandidateView, readStateComparison } from './state-memory-candidates.mjs';
 import { proposeReportedStateFromReview } from './reported-state-persistence.mjs';
 import { withStateAnalysisExecution, withStateAnalysisExecutions, isStateAnalysisExecutionObsolete } from './state-analysis-execution.mjs';
-import { buildStateJudgmentBatch, createStateJudgmentBatch } from './state-judgment-batch.mjs';
+import { buildStateJudgmentCheckpointRequest, createStateJudgmentBatch, stateJudgmentLanguage } from './state-judgment-batch.mjs';
 import { applyPreferenceJudgment, bindStateJudgment, formReportedState, resolveStateJudgmentMatch } from './state-judgment-engine.mjs';
 import { recordStateJudgment, previousIdentityValues, STATE_JUDGMENT_VERSION, stateJudgmentHash } from './state-judgment-storage.mjs';
 import { queueCounterpartRelationshipRequests } from './relationship-requests.mjs';
@@ -77,12 +77,14 @@ function fallbackRequest(repository, request, reason, eventGoalStatus = 'failed'
   };
 }
 
-function retryOrFallbackRequest(repository, request, error) {
+function retryOrFallbackRequest(repository, request, error, retryStage) {
   const reason = clean(error.message) || 'state-judgment-failed';
   if (isStateAnalysisBudgetError(error)) return fallbackRequest(repository, request, reason);
   const recorded = repository.recordStateAnalysisRequestFailure({
     agentId: request.agent_id, requestId: request.id, errorMessage: reason,
     errorDetails: { stage: 'state-judgment', stateFamily: request.state_family, errorCode: error.code || '',
+      retryReason: error.retryReason || error.metadata?.stateJudgmentBatch?.failureReason || error.code || retryStage,
+      ...(error.requestId && { modelRequestId: error.requestId }),
       providerDiagnostics: error.diagnostics || error.metadata?.providerDiagnostics || {} },
     maxAttempts: error.code === 'MAX_TOKENS' ? 1 : 3,
   });
@@ -106,63 +108,65 @@ function appendPreferenceHistory(repository, request, snapshot, context) {
   const comparisonMemories = [];
   const sources = new Map(snapshot.sourceRecords.map(row => [row.id, row]));
   const sourceView = executionEventSourceView(repository, request.agent_id);
+  const include = item => {
+    if (seen.has(item.memory_id)) return false;
+    const requestId = item.payload.analysisRequest?.id;
+    const earlier = requestId && repository.getStateAnalysisRequest(request.agent_id, requestId);
+    if (!earlier || earlier.status !== 'completed') return false;
+    const material = evidenceSnapshot(repository, earlier, {}, { memoryIds: [item.memory_id], allowedSourceIds: item.sourceIds });
+    const [memory] = material.memories;
+    if (!memory || memory.sourceIds.length !== item.sourceIds.length
+      || memory.kind === 'utterance' && material.sourceRecords.some(source => source.content !== memory.content)) return false;
+    seen.add(item.memory_id);
+    comparisonMemories.push(memory);
+    for (const source of material.sourceRecords) if (!sources.has(source.id)) sources.set(source.id, source);
+    return true;
+  };
   for (const canonicalKey of keys) {
     const observations = repository.listStateEvidenceObservations(request.agent_id, { stateFamily: 'preference', canonicalKey,
       subjectRole: request.subject_role, subjectKey: request.subject_key, world: snapshot.world,
-      qualifications: ['qualified'], limit: 1000 })
-      .filter(item => !seen.has(item.memory_id) && currentPreferenceBehavior(repository, item, sourceView));
+      qualifications: ['qualified'], activeMemory: true, limit: 1000 })
+      .filter(item => !seen.has(item.memory_id) && isPreferenceBehaviorObservation(item, sourceView));
     const support = observations.filter(item => item.effective_direction === 'support').map(item => ({ item,
-      ...preferenceObservationProof(repository, item, sourceView), day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
-    const contexts = new Set(), days = new Set(), sent = new Set();
-    const comparison = [];
-    // Preserve the strongest available proof for the existing thresholds
-    // within three supporting memories and one piece of counterevidence.
-    while (comparison.length < 3) {
-      const remaining = support.filter(row => !sent.has(row.item.memory_id));
-      const newContext = row => contexts.size < 2 && row.contextId && !contexts.has(row.contextId);
+      day: dateKeyInTimeZone(item.observed_at, repository.timeZone) }));
+    const contexts = new Set(), days = new Set(), tried = new Set();
+    const pick = predicate => support.find(row => {
+      if (tried.has(row.item.memory_id) || !predicate(row)) return false;
+      tried.add(row.item.memory_id);
+      return include(row.item);
+    });
+    for (let comparisons = 0; comparisons < 3; comparisons++) {
+      const newContext = ({ item }) => contexts.size < 2 && item.context_id && !contexts.has(item.context_id);
       const newDay = row => days.size < 2 && row.day && !days.has(row.day);
-      const next = (!comparison.length && remaining.find(row => row.signal === 'active_choice'))
-        || remaining.find(row => newContext(row) && newDay(row)) || remaining.find(newContext) || remaining.find(newDay) || remaining[0];
+      const next = (!comparisons && pick(row => row.item.signal === 'active_choice'))
+        || pick(row => newContext(row) && newDay(row)) || pick(newContext) || pick(newDay) || pick(() => true);
       if (!next) break;
-      sent.add(next.item.memory_id);
-      if (next.contextId) contexts.add(next.contextId);
+      if (next.item.context_id) contexts.add(next.item.context_id);
       if (next.day) days.add(next.day);
-      comparison.push(next.item);
     }
-    const counter = observations.find(item => item.effective_direction === 'opposition');
-    if (counter) comparison.push(counter);
-    for (const item of comparison) {
-      if (seen.has(item.memory_id)) continue;
-      const requestId = item.payload.analysisRequest?.id;
-      const earlier = requestId && repository.getStateAnalysisRequest(request.agent_id, requestId);
-      if (!earlier || earlier.status !== 'completed') continue;
-      const material = evidenceSnapshot(repository, earlier, {}, { memoryIds: [item.memory_id], allowedSourceIds: item.sourceIds });
-      if (!material.memories.length) continue;
-      seen.add(item.memory_id);
-      comparisonMemories.push(...material.memories);
-      for (const source of material.sourceRecords) if (!sources.has(source.id)) sources.set(source.id, source);
-    }
+    observations.find(item => item.effective_direction === 'opposition' && include(item));
   }
   snapshot.comparisonMemories = comparisonMemories;
   snapshot.sourceRecords = [...sources.values()];
 }
 
-async function prepareJob(options, request) {
-  const { repository, snapshotOptions, embeddingProvider, usageLedgerPath, analysisExecution, draftEmbeddingFailures, preparedComparisons } = options;
+const hasExtractedRelationship = request => request.state_family === 'relationship' && request.metadata.relationshipJudgment;
+
+function prepareEvidence(options, request) {
+  const { repository, snapshotOptions } = options;
   const snapshot = evidenceSnapshot(repository, request, snapshotOptions);
   const problem = validatePreflight(repository, request, snapshot);
-  if (problem) return { problem };
   snapshot.target = { ...snapshot.target, stateLabel: request.target_label,
     subjectLabel: request.metadata?.subjectName || request.subject_key, ...request.targetSpec,
     canonicalKey: request.metadata.originalCanonicalKey || request.canonical_key };
-  // Preserve the exact persisted target contract, including fixed identity and counterpart fields.
+  return { request, repository, snapshot, problem };
+}
+
+async function prepareJob(options, evidence) {
+  const { repository, embeddingProvider, usageLedgerPath, analysisExecution, draftEmbeddingFailures, preparedComparisons } = options;
+  const { request, snapshot } = evidence;
+  const language = stateJudgmentLanguage(snapshot, request.state_family);
   let context;
-  if (request.state_family === 'relationship' && request.metadata.relationshipJudgment) {
-    const draft = repository.materializeStateAnalysisMemory(request.agent_id, request.id);
-    if (draft) snapshot.world = memoryWorldScope(draft);
-    const { judgment, canonicalKey, candidates } = prepareExtractedRelationship(repository, request, snapshot);
-    return { request, repository, snapshot, context: { draft, candidates, defaultCanonicalKey: canonicalKey }, extractedJudgment: judgment };
-  }
   const eventEvidence = request.metadata.eventGoalEvidence;
   if (eventEvidence) {
     if (!eventGoalEvidenceIsCurrent(repository, request.agent_id, eventEvidence)) return { problem: 'event-continuity-evidence-changed' };
@@ -197,8 +201,8 @@ async function prepareJob(options, request) {
   ]);
   const material = analysisSourceMaterial({ ...snapshot, stateCandidates: [...candidates, ...comparisonMemories],
     semanticMemory: context.draft });
-  const job = { repository, request, snapshot, context, material, execution: analysisExecution };
-  const single = buildStateJudgmentBatch([job]).request;
+  const job = { repository, request, snapshot, context, material, language, execution: analysisExecution };
+  const single = buildStateJudgmentCheckpointRequest(job);
   const checkpoint = analysisExecution.firstStage(single, snapshot);
   return { ...job, checkpoint, inputHash: stateJudgmentHash([single.input, single.schema, single.systemPrompt, material, request.input_hash]) };
 }
@@ -283,7 +287,7 @@ function applyJudgment(options, job, judgment, generation) {
     const evidenceMaterial = analysisSourceMaterial({ ...snapshot,
       memories: snapshot.memories.map(({episodeIds,...memory})=>memory) }, { includeComparisons: false });
     const record = recordStateJudgment(repository, bound, judgment, match, snapshot, generation, evidenceMaterial);
-    const review = formReportedState(repository, bound, snapshot, judgment, match, record);
+    const review = formReportedState(repository, bound, snapshot, judgment, match, record, context.draft);
     const materialized = record.observations.map(observation => ({ observation,
       evidence: materializeStateEvidenceMemory(repository, observation) }));
     const hasReportEvidence = materialized.some(({ evidence }) => evidence?.kind === 'report');
@@ -294,7 +298,7 @@ function applyJudgment(options, job, judgment, generation) {
       // does not borrow an existing target until its identity is known.
       try {
         inferredPreference = applyPreferenceJudgment(repository, bound,
-          match.resolution === 'ambiguous' ? { ...judgment, formation: null } : judgment, snapshot.world);
+          match.resolution === 'ambiguous' ? { ...judgment, formation: null } : judgment, snapshot.world, snapshot);
         preferenceProposal = inferredPreference.proposal;
       } catch (error) {
         if (!(error instanceof PreferenceStateValidationError)) throw error;
@@ -346,7 +350,7 @@ function applyJudgment(options, job, judgment, generation) {
   });
 }
 
-async function processClaimed(options, batch) {
+async function processClaimed(options, batch, staged) {
   const { repository, requestId, agentId, analysisExecution } = options;
   const request = repository.getStateAnalysisRequest(agentId, requestId);
   if (!request) throw new Error('State analysis request was not found.');
@@ -354,41 +358,94 @@ async function processClaimed(options, batch) {
   if (!supportedRequest(request)) return { status: 'unsupported', reason: request.state_family, request, proposal: null };
   if (request.subject_role === 'shared') return fallbackRequest(repository, request, 'reported-state-family-requires-individual-subject');
 
-  let finish;
-  const finished = new Promise(resolve => { finish = resolve; });
-  try {
-    let job = await prepareJob(options, request);
-    if (job.problem) return fallbackRequest(repository, request, job.problem, 'cancelled');
-    if (job.extractedJudgment) {
-      return applyJudgment(options, job, job.extractedJudgment, request.metadata.extractionReceipt || {});
+  const finished = Promise.withResolvers();
+  async function attempt() {
+    let retryStage = 'prepare-state-judgment';
+    const waiting = response => ({ status: 'waiting-for-predecessor', ...response, request, proposal: null });
+    try {
+      const evidence = prepareEvidence(options, request);
+      let job, preparationError;
+      if (!evidence.problem && !hasExtractedRelationship(request)) {
+        try { job = await prepareJob(options, evidence); }
+        catch (error) { preparationError = error; }
+      }
+      const problem = evidence.problem || job?.problem;
+      if (!job || problem) {
+        // Even a failed preparation occupies its evidence position. Archive
+        // results only bind to the live comparison after this turn is granted.
+        const response = await batch.submit({ ...evidence, local: true, error: preparationError, finished: finished.promise });
+        if (response.predecessorId) return waiting(response);
+        if (problem) return fallbackRequest(repository, request, problem, 'cancelled');
+        analysisExecution.assertCurrent();
+        const current = repository.getStateAnalysisRequest(agentId, requestId);
+        const fresh = prepareEvidence(options, current);
+        if (fresh.problem) return fallbackRequest(repository, current, fresh.problem, 'cancelled');
+        const { snapshot } = fresh;
+        const draft = repository.materializeStateAnalysisMemory(agentId, requestId);
+        if (draft) snapshot.world = memoryWorldScope(draft);
+        const { judgment, canonicalKey, candidates } = prepareExtractedRelationship(repository, current, snapshot);
+        retryStage = 'apply-state-judgment';
+        return applyJudgment(options, { ...fresh, context: { draft, candidates, defaultCanonicalKey: canonicalKey },
+          extractedJudgment: judgment }, judgment, current.metadata.extractionReceipt || {});
+      }
+
+      if (staged) {
+        const previousId = staged.scope.earlier.get(staged.result.matchRef);
+        const previous = previousId && repository.getStateAnalysisRequest(agentId, previousId);
+        const target = previous?.metadata.stateJudgmentResult;
+        if (previous && previous.status !== 'pending' && !target?.stateId && !target?.evidence?.length
+          && staged.job.checkpoint.contractHash === job.checkpoint.contractHash && staged.scope.codec.isCurrent()) {
+          // The old wire scope is only valid for auditing this unavailable
+          // predecessor, not as a checkpoint for a new comparison.
+          retryStage = 'bind-state-judgment';
+          const judgment = bindStateJudgment(staged.result, staged.scope, job.snapshot, job.inputHash, request.state_family);
+          if (judgment.match.predecessorId === previousId) {
+            analysisExecution.finishAnalysis();
+            retryStage = 'apply-state-judgment';
+            return applyJudgment(options, job, judgment, { ...staged.generation, usage: null, costAmount: 0 });
+          }
+        }
+      }
+
+      const runInScope = AsyncLocalStorage.snapshot();
+      const refresh = () => runInScope(() => {
+        analysisExecution.refreshComparisons();
+        const fresh = prepareEvidence(options, request);
+        return fresh.problem ? fresh : prepareJob(options, fresh);
+      });
+      retryStage = 'state-judgment-dispatch';
+      const response = await batch.submit({ ...job, finished: finished.promise, refresh });
+      if (response.predecessorId) return waiting(response);
+      job = response.job;
+      const generation = response.generation;
+      let judgment = generation.output;
+      if (response.result) {
+        retryStage = 'bind-state-judgment';
+        judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
+        retryStage = 'save-state-judgment-checkpoint';
+        job.checkpoint.save({ ...generation, output: judgment });
+      }
+      retryStage = 'apply-state-judgment';
+      return applyJudgment(options, job, judgment, generation);
+    } catch (error) {
+      assertEventSourceExecutionCurrent();
+      if (isStateAnalysisExecutionObsolete(error)) throw error;
+      return retryOrFallbackRequest(repository, request, error, retryStage);
     }
-    const runInScope = AsyncLocalStorage.snapshot();
-    const refresh = () => runInScope(() => {
-      analysisExecution.refreshComparisons();
-      return prepareJob(options, request);
-    });
-    const response = await batch.submit({ ...job, finished, refresh });
-    job = response.job;
-    const generation = response.generation;
-    let judgment = generation.output;
-    if (response.result) {
-      judgment = bindStateJudgment(response.result, response.scope, job.snapshot, job.inputHash, job.request.state_family);
-      job.checkpoint.save({ ...generation, output: judgment });
-    }
-    return applyJudgment(options, job, judgment, generation);
-  } catch (error) {
-    assertEventSourceExecutionCurrent();
-    if (isStateAnalysisExecutionObsolete(error)) throw error;
-    return retryOrFallbackRequest(repository, request, error);
-  } finally {
-    finish();
   }
+
+  let result;
+  try { return result = await attempt(); }
+  finally { finished.resolve(result || { request: repository.getStateAnalysisRequest(agentId, requestId) }); }
 }
 
 function makeBatch(options, requestIds) {
   return createStateJudgmentBatch({ ...options.firstStageBatchOptions, generator: options.generator,
     agentId: options.agentId, usageLedgerPath: options.usageLedgerPath, requestIds });
 }
+
+const attemptSummary = result => ({ status: result.status, reason: clean(result.reason),
+  attemptCount: Number(result.attemptCount || result.request?.metadata?.attemptCount || 0), failure: result.failure || null });
 
 export async function processStateAnalysisRequest(options = {}) {
   const batch = makeBatch(options, [options.requestId]);
@@ -408,38 +465,72 @@ export async function processPendingStateAnalysisRequests({ maxRequests = DEFAUL
   }
   if (typeof generator !== 'function') throw new Error('State analysis batch processing requires a generator.');
   options.agentId = agentId;
-  const requests = repository.listStateAnalysisRequests(agentId, {
-    statuses: ['pending'], stateFamilies: Object.keys(STATE_FAMILY_POLICY), limit: DEFAULT_MAXIMUM_STATE_REQUESTS,
-  }).filter(supportedRequest).slice(0, maximum);
+  const requests = [];
+  const stateFamilies = Object.keys(STATE_FAMILY_POLICY);
+  let after;
+  while (requests.length < maximum) {
+    const page = repository.listStateAnalysisRequests(agentId, {
+      statuses: ['pending'], stateFamilies, limit: DEFAULT_MAXIMUM_STATE_REQUESTS, after,
+    });
+    requests.push(...page.filter(supportedRequest).slice(0, maximum - requests.length));
+    if (page.length < DEFAULT_MAXIMUM_STATE_REQUESTS) break;
+    after = page.at(-1);
+  }
   const results = [];
   for (const group of Map.groupBy(requests, request => request.batch_id).values()) {
     const ids = group.map(request => request.id);
     const batch = makeBatch(options, ids);
-    const initial = await withStateAnalysisExecutions(options, ids, claimed => processClaimed(claimed, batch), {
+    let proposalOrder = ids;
+    const settled = await withStateAnalysisExecutions(options, ids, claimed => processClaimed(claimed, batch), {
       prepare: (claimed, assertLeaseAndEvidence) => prepareDraftEmbeddings(options, claimed, assertLeaseAndEvidence),
       onSettled: id => batch.complete(id),
+      async finalize(initial, resume) {
+        const outcomes = new Map(ids.map((id, index) => [id, initial[index]]));
+        const lanes = batch.orderedRequestLanes();
+        const ordered = new Set(lanes.flat());
+        lanes.push(...ids.filter(id => !ordered.has(id)).map(id => [id]));
+        proposalOrder = lanes.flat();
+        const resolved = new Map();
+        await batch.recoverLanes(lanes, async lane => {
+          let unsettled;
+          for (const id of lane) {
+            const attempts = [];
+            const failure = error => {
+              assertEventSourceExecutionCurrent();
+              return { status: 'retryable-failure', reason: error.message, request: repository.getStateAnalysisRequest(agentId, id) };
+            };
+            const outcome = outcomes.get(id);
+            let result = outcome.status === 'fulfilled' ? outcome.value : failure(outcome.reason);
+            let automaticRetries = 0;
+            while (['retry-pending', 'waiting-for-predecessor'].includes(result.status)) {
+              if (unsettled) {
+                result = { status: 'deferred', reason: 'state-analysis-predecessor-pending',
+                  request: repository.getStateAnalysisRequest(agentId, id), proposal: null };
+                break;
+              }
+              if (result.status === 'retry-pending') { attempts.push(attemptSummary(result)); automaticRetries++; }
+              const retry = makeBatch(options, [id]);
+              const staged = result.staged;
+              try { result = await resume(id, claimed => processClaimed(claimed, retry, staged)); }
+              catch (error) { result = failure(error); }
+              finally { retry.complete(id); }
+            }
+            attempts.push(attemptSummary(result));
+            if (!result.request || result.request.status === 'pending') unsettled = true;
+            resolved.set(id, { ...result, automaticRetries, attempts });
+          }
+        });
+        return ids.map(id => ({ status: 'fulfilled', value: resolved.get(id) }));
+      },
     });
-    for (const [index, request] of group.entries()) {
-      const attempts = [];
-      let result;
-      let first = initial[index];
-      do {
-        try {
-          if (first) {
-            const outcome = first;
-            first = null;
-            if (outcome.status === 'rejected') throw outcome.reason;
-            result = outcome.value;
-          } else result = await processStateAnalysisRequest({ ...options, requestId: request.id });
-        } catch (error) {
-          assertEventSourceExecutionCurrent();
-          result = { status: 'retryable-failure', reason: error.message, request: repository.getStateAnalysisRequest(agentId, request.id) };
-        }
-        attempts.push({ status: result.status, reason: clean(result.reason),
-          attemptCount: Number(result.attemptCount || result.request?.metadata?.attemptCount || 0), failure: result.failure || null });
-      } while (result.status === 'retry-pending');
-      results.push({ ...result, automaticRetries: attempts.length-1, attempts });
-      if (result.proposal) await onProposal?.(result.proposal);
+    const groupResults = new Map(ids.map((id, index) => {
+      const result = settled[index].value;
+      return [id, result.attempts ? result : { ...result, automaticRetries: 0, attempts: [attemptSummary(result)] }];
+    }));
+    results.push(...groupResults.values());
+    for (const id of proposalOrder) {
+      const proposal = groupResults.get(id).proposal;
+      if (proposal) await onProposal?.(proposal);
     }
   }
   const counts = Object.fromEntries(['proposal-pending', 'completed-without-proposal', 'provisional-review', 'retry-pending',

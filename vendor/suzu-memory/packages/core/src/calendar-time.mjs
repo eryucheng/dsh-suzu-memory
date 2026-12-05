@@ -8,10 +8,24 @@ export function sourceCalendarTimeKnown(record) {
     && metadata.eventMetadata?.sourceTimeKnown !== false && metadata.eventMetadata?.timelineOrder !== 'synthetic-only';
 }
 
+export function eventSourceCalendarDate(source, timeZone) {
+  return source?.lifecycle === 'active' && sourceCalendarTimeKnown(source)
+    ? dateKeyInTimeZone(source.occurred_at, timeZone) : '';
+}
+
 export function eventCalendarRange(record) {
   const range = record?.metadata?.eventTimeRange;
   return range && sourceCalendarTimeKnown(record) && !record.event_date && !record.eventDate && !record.event_start && !record.eventStart
     ? range : null;
+}
+
+export function legacyGoalCalendarDate(record) {
+  if ((record?.state_family ?? record?.stateFamily) !== 'goal') return '';
+  if (record.event_date || record.eventDate || record.event_start || record.eventStart
+    || record.event_end || record.eventEnd || eventCalendarRange(record)) return '';
+  const metadata = record.metadata;
+  const date = (metadata?.reportedStateDraft?.goalClaim ?? metadata?.goalClaim)?.deadlineDate;
+  return isValidCalendarDate(date) ? date : '';
 }
 
 /** Model material must not present internal ordering timestamps as calendar evidence. */
@@ -75,8 +89,12 @@ export function calendarDateKey(value, timeZone) {
 export function deriveEpisodeBoundary(members, timeZone) {
   const occurred = members.filter(memory => !['plan', 'open_loop'].includes(memory.kind));
   const evidence = (occurred.length ? occurred : members)
-    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd']));
-  const dates = evidence.flatMap(memory => [memory.eventDate, memory.eventStart, memory.eventEnd])
+    .map(memory => modelCalendarFields(memory, ['eventDate', 'eventStart', 'eventEnd', 'eventTimeRange']));
+  const dates = evidence.flatMap(({ eventDate, eventStart, eventEnd, eventTimeRange }) => {
+    const { startDate, endDate } = eventTimeRange ?? {};
+    const hasRange = isValidCalendarDate(startDate) && isValidCalendarDate(endDate) && startDate <= endDate;
+    return [eventDate, eventStart, eventEnd, ...(hasRange ? [startDate, endDate] : [])];
+  })
     .map(value => calendarDateKey(value, timeZone)).filter(isValidCalendarDate).sort();
   const byInstant = (left, right) => Date.parse(left) - Date.parse(right);
   const exact = value => Number.isFinite(Date.parse(value));

@@ -22,7 +22,7 @@ parentPort.on('message', async message => {
     return;
   }
   if (message.type !== 'retrieve') return;
-  const { id, input, embedding, embeddingBatch } = message;
+  const { id, input, embedding, embeddingBatch, embeddingModel, embeddingDimensions } = message;
   const controller = new AbortController();
   controllers.set(id, controller);
   try {
@@ -31,11 +31,13 @@ parentPort.on('message', async message => {
       embeddingCalls.set(callId, { resolve, reject, jobId: id });
       parentPort.postMessage({ type: 'embedding', id, callId, ...payload });
     });
-    const embeddingProvider = embedding ? text => requestEmbedding({ text }) : null;
+    const embeddingProvider = embedding ? Object.assign(text => requestEmbedding({ text }),
+      { model: embeddingModel, dimensions: embeddingDimensions }) : null;
     if (embeddingProvider && embeddingBatch) embeddingProvider.embedMany = texts => requestEmbedding({ texts });
     const value = await retrieveMemories({ ...input, embeddingProvider, signal: controller.signal });
-    const documents = value.records?.map(record => record.document);
-    parentPort.postMessage({ type: 'result', id, value, documents });
+    const { unfoldedRecords } = value;
+    const documents = [...value.records, ...(unfoldedRecords || [])].map(record => record.document);
+    parentPort.postMessage({ type: 'result', id, value, documents, unfoldedRecords });
   } catch (error) { parentPort.postMessage({ type: 'result', id, error: failure(error) }); }
   finally { controllers.delete(id); }
 });

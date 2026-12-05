@@ -1,7 +1,9 @@
 import { memoryWorldScope, commonMemoryWorld, memoryWorldsCompatible } from './ontology.mjs';
 import { isDeepStrictEqual } from 'node:util';
+import { memoryTextLanguage } from './text-language.mjs';
 import { enqueueMemoryMaintenanceTasks, MAINTENANCE_TASK_TYPES } from './maintenance-tasks.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from "./canonical-hash.mjs";
 import { readStateAnalysisSemanticMemory, recordStateClosure } from './reported-state-policy.mjs';
 import { updateAssociationGraph } from './association-graph.mjs';
 import { readStateObservationExtractionFields } from './state-extraction-fields.mjs';
@@ -65,18 +67,6 @@ function bounded(value, fallback = 0.5) {
 
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function canonicalHash(value) {
-  return createHash("sha256").update(JSON.stringify(canonicalValue(value))).digest("hex");
 }
 
 function cleanStringList(values) {
@@ -211,7 +201,8 @@ function normalizeEvidence(repository, { agentId, subjectRole, subjectKey, canon
         throw new PreferenceStateValidationError(`Preference proposal evidence ${memoryId} belongs to a different subject.`);
       }
     }
-    const evidenceSnapshotHash = preferenceEvidenceSnapshot(repository.getMemoryDetail(agentId, memoryId), {
+    const detail = repository.getMemoryDetail(agentId, memoryId);
+    const evidenceSnapshotHash = preferenceEvidenceSnapshot(detail, {
       memoryId,
       sourceIds,
     });
@@ -224,6 +215,7 @@ function normalizeEvidence(repository, { agentId, subjectRole, subjectKey, canon
       confidence,
       sourceIds,
       evidenceSnapshotHash,
+      language: memoryTextLanguage(detail.sources.filter(source => sourceIds.includes(source.id))),
       knownAt: memory.known_at || memory.event_start || memory.recorded_at,
       label: { ...object(item) },
     };
@@ -254,10 +246,22 @@ function transitionFor({ currentLevel, proposedLevel, previewStatus, evidenceRev
   return evidenceReviewMode === "full_canonical" ? "downgrade" : "challenge";
 }
 
-function formatState({ level, subjectLabel, objectLabel, scopeLabel }) {
-  const scope = clean(scopeLabel) ? `在${clean(scopeLabel)}中` : "";
+function formatState({ level, subjectLabel, objectLabel, scopeLabel, language }) {
   const holder = clean(subjectLabel);
   const target = clean(objectLabel);
+  if (language === 'en') {
+    const scope = clean(scopeLabel) ? ` in ${clean(scopeLabel)}` : '';
+    const content = {
+      situational_tolerance: `${holder} accepts ${target}${scope}, but the evidence does not show a preference.`,
+      selection_tendency: `${holder} tends to choose ${target}${scope}.`,
+      stable_preference: `${holder} shows a stable preference for ${target}${scope}.`,
+      direct_preference: `${holder} explicitly likes ${target}${scope}.`,
+      explicit_rejection: `${holder} explicitly dislikes ${target}${scope}.`,
+      no_conclusion: `There is insufficient evidence to tell whether ${holder} prefers ${target}${scope}.`,
+    };
+    return { title: `${holder}'s preference for ${target}`, content: content[level] };
+  }
+  const scope = clean(scopeLabel) ? `在${clean(scopeLabel)}中` : "";
   const title = `${holder}对${target}的偏好认识`;
   const contentByLevel = {
     situational_tolerance: `${holder}${scope}对${target}表现为可以接受，但现有证据不足以说明喜欢。`,
@@ -423,6 +427,7 @@ export function proposePreferenceState(repository, input = {}) {
     subjectLabel,
     objectLabel,
     scopeLabel: input.scopeLabel,
+    language: evidence.every(item => item.language === 'en') ? 'en' : 'zh',
   });
   const confidenceFallback = evidence.length
     ? evidence.reduce((sum, item) => sum + item.confidence, 0) / evidence.length

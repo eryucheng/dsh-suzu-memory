@@ -1,5 +1,6 @@
 import { boundedInteger, responseHeader, providerHttpMessage, requestCompatibleJson } from './openai-compatible-transport.mjs';
 import { normalizeOpenAiCompatibleBaseUrl, openAiCompatibleEndpoint } from './openai-compatible-url.mjs';
+import { renderModelContract } from './model-contract.mjs';
 
 export const DEFAULT_GENERATION_MAX_OUTPUT_TOKENS = 32_768;
 
@@ -41,17 +42,57 @@ function jsonText(value) {
   return clean(value).replace(/^\uFEFF/u, '').replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '').trim();
 }
 
-function parseJsonContent(value) {
+function leadingJsonObject(text) {
+  if (!text.startsWith('{')) return null;
+  const closing = [];
+  let quoted = false, escaped = false, end = 0;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') closing.push(char === '{' ? '}' : ']');
+    else if (char === '}' || char === ']') {
+      if (closing.pop() !== char) return null;
+      if (!closing.length) { end = index + 1; break; }
+    }
+  }
+  if (!end || end >= text.length) return null;
+  const rawTrailing = text.slice(end);
+  let trailing = rawTrailing.trim();
+  const closedFence = trailing.startsWith('```');
+  if (closedFence) trailing = trailing.slice(3).trim();
+  else if (!/^\s/u.test(rawTrailing)) return null;
+  if (trailing && (/^[,:{}[\]"]/u.test(trailing) || /[{}]/u.test(trailing)
+    || /^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/u.test(trailing))) return null;
+  const parsed = JSON.parse(text.slice(0, end));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed;
+}
+
+function parseJsonContent(value, english) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   const text = jsonText(value);
-  if (!text) throw Object.assign(new Error('记忆处理 API 没有返回结构化内容。'),
+  if (!text) throw Object.assign(new Error(english ? 'The memory provider returned no structured content.' : '记忆处理 API 没有返回结构化内容。'),
     { code: 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT' });
   try {
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('顶层必须是 JSON 对象');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(english ? 'The response must be a JSON object.' : '顶层必须是 JSON 对象');
+    }
     return parsed;
   } catch (cause) {
-    const error = new Error('记忆处理 API 返回的不是有效 JSON：' + cause.message, { cause });
+    try {
+      const recovered = leadingJsonObject(text);
+      if (recovered) return recovered;
+    } catch {
+      // Preserve the original strict JSON parse failure.
+    }
+    const error = new Error((english ? 'The memory provider did not return valid JSON: ' : '记忆处理 API 返回的不是有效 JSON：') + cause.message, { cause });
     error.code = 'MEMORY_PROVIDER_INVALID_STRUCTURED_OUTPUT';
     Object.defineProperty(error, 'rawOutput', { value });
     throw error;
@@ -118,8 +159,11 @@ export function createOpenAiCompatibleStructuredGenerator({
   delete extraBody.tool_choice;
   delete extraBody.response_format;
 
-  const buildPayload = ({ input, modelInput, systemPrompt, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
-    const system = clean(systemPrompt) + '\n\n按以下 JSON Schema 返回一个 JSON 对象：\n' + JSON.stringify(modelSchema ?? schema ?? {});
+  const buildPayload = ({ input, modelInput, systemPrompt, promptLanguage, schema, modelSchema, maxOutputTokens: requestOutputLimit } = {}) => {
+    const schemaInstruction = promptLanguage === 'en'
+      ? 'Return one JSON object matching Output. ? marks optional keys. Choose one alternative at |. Objects allow only listed keys unless ... is shown.'
+      : '按 Output 返回一个 JSON 对象。? 表示可选字段，| 分隔的形式选一种。对象按列出的字段填写，... 表示允许其他字段。';
+    const system = `${clean(systemPrompt)}\n\n${schemaInstruction}\n${renderModelContract(modelSchema ?? schema ?? {})}`;
     const content = String(modelInput ?? input ?? '');
     const maxTokens = boundedInteger(requestOutputLimit, outputLimit, 1, outputLimit);
     const payload = { ...extraBody, model, temperature: 0, max_tokens: maxTokens };
@@ -129,6 +173,7 @@ export function createOpenAiCompatibleStructuredGenerator({
   };
   const generate = async function generate(request = {}) {
     const { signal, allowPartialOutput } = request;
+    const english = request.promptLanguage === 'en';
     const signals = [signal, getSignal?.()].filter(Boolean);
     const operationSignal = signals.length ? AbortSignal.any(signals) : undefined;
     operationSignal?.throwIfAborted();
@@ -172,7 +217,7 @@ export function createOpenAiCompatibleStructuredGenerator({
       if (['length', 'max_tokens'].includes(finishReason)) {
         if (allowPartialOutput) {
           let output;
-          try { output = parseJsonContent(content); }
+          try { output = parseJsonContent(content, english); }
           catch { output = completedJsonFields(content); }
           if (output) {
             responseInfo.metadata.outputTruncated = true;
@@ -183,7 +228,7 @@ export function createOpenAiCompatibleStructuredGenerator({
           code: 'MAX_TOKENS', diagnostics: { kind: 'output-limit', finishReason, maxOutputTokens: payload.max_tokens },
         });
       }
-      return modelReceipt(request, responseInfo, parseJsonContent(content));
+      return modelReceipt(request, responseInfo, parseJsonContent(content, english));
     } catch (error) {
       Object.assign(error, responseInfo);
       throw error;

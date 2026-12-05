@@ -13,16 +13,17 @@ import {
   MEMORY_STRUCTURE_OUTPUT_SCHEMA,
   parseStructureGeneration,
   DEFAULT_MAXIMUM_PROPOSALS, proposalCountLimit, proposalSchemaForLimit,
-  STRUCTURE_SUMMARY_INSTRUCTIONS,
   withStructureModelOutput,
 } from "./prompt.mjs";
 import { buildStructureSnapshot } from "./snapshot.mjs";
 import { canProposeStructure, enforceStructureCandidatePolicy } from "./policy.mjs";
 import { generateStructureSummary, structureSummaryNeedsRefresh, refreshStructureSummary as refreshSummary } from './summary-service.mjs';
-import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText, SHARED_ORGANIZATION_MATERIAL } from './generation-input.mjs';
+import { withGenerationReferences, prepareGenerationRequest, decodeGenerationText } from './generation-input.mjs';
+import { organizationLanguage, organizationPromptResource, sharedOrganizationMaterialInstruction } from './organization-language.mjs';
 
 const PACKAGE_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_PROMPT_PATH = path.join(PACKAGE_ROOT, "resources", "system-prompt.md");
+const defaultPrompt = organizationPromptResource('system-prompt');
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -79,13 +80,15 @@ export function prepareStructureGeneration({
   });
   if (!snapshot.currentMemories.length || !canProposeStructure(snapshot)) return { snapshot, request: null, reason: snapshot.currentMemories.length ? "no-possible-structure-operation" : "no-eligible-current-memories" };
   const historicalPrefix = Boolean(snapshot.retrospectiveContext);
-  const systemPrompt = [...(historicalPrefix ? [SHARED_ORGANIZATION_MATERIAL] : []),
-    fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim(), STRUCTURE_SUMMARY_INSTRUCTIONS].join('\n\n');
+  const promptLanguage = organizationLanguage(snapshot.currentMemories, snapshot.retrospectiveContext);
+  const systemPrompt = [...(historicalPrefix ? [sharedOrganizationMaterialInstruction(promptLanguage)] : []),
+    systemPromptPath === DEFAULT_PROMPT_PATH ? defaultPrompt(promptLanguage) : fs.readFileSync(path.resolve(systemPromptPath), 'utf8').trim()]
+    .join('\n\n');
   const input = buildStructureGenerationInput(snapshot);
   const request = withGenerationReferences(withStructureModelOutput({
     input,
-    systemPrompt,
-    buildPersonModel: (records, sourceRows) => createMemoryPersonModel(repository, agentId, records, { sourceRows }),
+    systemPrompt, promptLanguage,
+    buildPersonModel: (records, sourceRows, language) => createMemoryPersonModel(repository, agentId, records, { sourceRows, language }),
     schema: proposalSchemaForLimit(MEMORY_STRUCTURE_OUTPUT_SCHEMA, limit),
     schemaName: "memory-structure-proposals-v2",
     ...(snapshot.sourceMaterial ? { sourceMaterial: snapshot.sourceMaterial } : {}),
@@ -142,14 +145,22 @@ export async function proposeStructuresForBatch({
     batchId: normalizedBatchId,
     warnings,
   });
-  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { maximumProposals });
+  const rejected = [];
+  const rejectedIndices = new Set();
+  const parsed = parseStructureGeneration(resolveModelOutput(request, generation), { maximumProposals,
+    onRejected: ({ index, error }) => {
+      rejectedIndices.add(index);
+      rejected.push(organizationRejection(error, { index, inputVersion, generation }));
+    } });
   const model = generation.personModel || request.personModel;
   const inputChanged = !organizationInputIsCurrent(repository, normalizedAgentId, inputVersion);
   const proposed = [];
   const duplicates = [];
-  const rejected = [];
   const operations = [], attachments = new Map();
-  for (const [index, candidate] of parsed.proposals.entries()) {
+  let position = 0;
+  for (const candidate of parsed.proposals) {
+    while (rejectedIndices.has(position)) position++;
+    const index = position++;
     try {
       const target = candidate.operation === 'attach' && repository.getMemory(candidate.targetMemoryId);
       const linkOnly = target?.kind === 'topic' && readStructureSummaryMaterial(repository, target)?.topicScope === true;
@@ -216,7 +227,7 @@ export async function proposeStructuresForBatch({
   }
   return {
     status: rejected.some(item => item.retryable) ? 'partial-failure'
-      : parsed.proposals.length === limit ? 'capacity-reached'
+      : parsed.proposals.length + rejectedIndices.size === limit ? 'capacity-reached'
         : proposed.length ? "proposed" : duplicates.length ? "duplicates-only" : "no-valid-proposals",
     batchId: normalizedBatchId,
     snapshot,

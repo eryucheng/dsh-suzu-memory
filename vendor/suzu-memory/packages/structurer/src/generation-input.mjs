@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withModelReferences, compactModelMemoryDefaults, compactModelSourceRecord, memoryWorldsCompatible,
   modelRequestTokenBudget, prepareModelRequest, timestampInTimeZone, personModelTable, OrganizationCandidateError, OrganizationInputChangedError, storedPersonText } from '@suzu-memory/core';
 import { memoryBudgetError } from './budgeted-parts.mjs';
-import { organizationModelSchema, organizationSelectionScope, decodeOrganizationSelections, ORGANIZATION_SCHEMA_NAME } from './model-schema.mjs';
+import { organizationModelContract, organizationSelectionScope, decodeOrganizationSelections, ORGANIZATION_SCHEMA_NAME } from './model-schema.mjs';
 
 export function structureGenerationMaterial(snapshot) {
   const memories = snapshot.currentMemories;
@@ -70,8 +70,6 @@ function sharedMaterialFirst({ memories, sourceRecords = [], ...context }, share
   };
 }
 
-export const SHARED_ORGANIZATION_MATERIAL = '顶层 memories 是本批待整理的记忆，historicalMaterial.memories 是历史参考。两部分的 sourceRecords 按引用 ID 合用。';
-
 function localizeTimestamps(material, timeZone) {
   const { historicalMaterial = {} } = material;
   const memories = [...material.memories, ...(historicalMaterial.memories || []), ...(material.candidateContainers || [])];
@@ -98,10 +96,10 @@ function compactRows(material) {
 }
 
 /** Canonical IDs stay in the application contract. Only the model wire uses local references. */
-export function withGenerationReferences(request, { historicalPrefix = false, sharedNewFirst = false, selectionInBody = false } = {}) {
+export function withGenerationReferences(request, { historicalPrefix = false, sharedNewFirst = false } = {}) {
   const rawMaterial = JSON.parse(request.input);
   const { memories, candidateContainers, sourceRecords } = rawMaterial;
-  const personModel = request.buildPersonModel?.([...memories, ...(candidateContainers || [])], sourceRecords);
+  const personModel = request.buildPersonModel?.([...memories, ...(candidateContainers || [])], sourceRecords, request.promptLanguage);
   const material = personModel ? {
     ...rawMaterial, ...(sourceRecords && { sourceRecords: sourceRecords.map(row => personModel.source(row)) }), memories: memories.map(row => personModel.row(row.id)),
     ...(candidateContainers && { candidateContainers: candidateContainers.map(row => personModel.row(row.id)) }),
@@ -141,18 +139,12 @@ export function withGenerationReferences(request, { historicalPrefix = false, sh
     .map(({ addableMemberIds, ...container }) => container);
   delete modelMaterial.retrospectiveContext;
   delete modelMaterial.relationContext;
-  if (selectionInBody) {
-    if (selectionScope && Object.keys(selectionScope).length) modelMaterial.selectionScope = selectionScope;
-    return { ...referenced, modelSchemaTemplate, modelSchema: modelSchemaTemplate, modelInput: JSON.stringify(modelMaterial),
-      decodeOutput: (output, responseFormat) => decodeOrganizationSelections(referenced.encodeReferences(output), selectionScope,
-        referenced.decodeOutput, request.schemaName,
-        request.schemaName === ORGANIZATION_SCHEMA_NAME && responseFormat === 'json-object' ? modelSchemaTemplate : undefined) };
-  }
-  if (selectionScope?.relations && (input.relationContext || input.retrospectiveContext)) {
-    modelMaterial.selectionScope = { relations: selectionScope.relations };
-  }
-  return { ...referenced, modelSchemaTemplate,
-    modelInput: JSON.stringify(modelMaterial), modelSchema: organizationModelSchema(modelSchemaTemplate, request.schemaName, selectionScope) };
+  const { modelSchema, modelScope } = organizationModelContract(modelSchemaTemplate, request.schemaName, selectionScope);
+  if (modelScope && Object.keys(modelScope).length) modelMaterial.selectionScope = modelScope;
+  return { ...referenced, modelSchemaTemplate, modelSchema, modelInput: JSON.stringify(modelMaterial),
+    decodeOutput: (output, responseFormat) => decodeOrganizationSelections(referenced.encodeReferences(output), selectionScope,
+      referenced.decodeOutput, request.schemaName,
+      request.schemaName === ORGANIZATION_SCHEMA_NAME && responseFormat === 'json-object' ? modelSchemaTemplate : undefined) };
 }
 
 export function decodeGenerationText(model, ids, value) {

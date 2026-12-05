@@ -1,5 +1,5 @@
 import { appendCompanionEvents, processPendingCompanionEvents } from '@suzu-memory/ingestion';
-import { MemoryRepository, openMemoryDatabase } from '@suzu-memory/core';
+import { MemoryRepository, openMemoryDatabase, resolveModelOutput } from '@suzu-memory/core';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LONG_TERM_EXTRACTION_SCHEMA, parseGeneratedLongTermExtraction } from '@suzu-memory/extraction';
@@ -16,15 +16,22 @@ function generator(ctx, controller = new AbortController(), overrides = {}) {
 
 test('structured generation uses the registered DSH route and maps token usage', async t => {
   const { ctx, adapter } = await host(t);
-  const result = await generator(ctx, new AbortController(), { maxTokens: resolveConfig({}).analysisMaxTokens })(request);
+  let decodeCalls = 0;
+  const generate = generator(ctx, new AbortController(), { maxTokens: resolveConfig({}).analysisMaxTokens });
+  const decodedRequest = { ...request, maxOutputTokens: 4096, decodeOutput: output => { decodeCalls++; return output; } };
+  const result = await generate(decodedRequest);
   assert.deepEqual(result.output, { memories: [] });
+  assert.deepEqual(resolveModelOutput(decodedRequest, result), { memories: [] });
+  assert.equal(decodeCalls, 1);
   assert.equal(result.usage.input_tokens, 30);
   assert.equal(result.usage.cache_read_input_tokens, 10);
   assert.equal(result.usage.cache_creation_input_tokens, 5);
   assert.equal(result.usage.output_tokens, 20);
   assert.match(adapter.calls[0].system, /memories/);
   assert.equal(adapter.calls[0].model, 'deepseek-test');
-  assert.equal(adapter.calls[0].maxTokens, 32768);
+  assert.equal(adapter.calls[0].maxTokens, 4096);
+  assert.equal(generate.outputTokenLimit, 32768);
+  assert.ok(generate.measureInputTokens(decodedRequest, text => text.length, { cacheStableText: true }) > 0);
   assert.equal(adapter.calls[0].messages[0].content[0].text, request.input);
   assert.equal(adapter.calls[0].tools, undefined);
 });

@@ -15,8 +15,12 @@ import { buildAffectiveCandidateAdjustments } from '../src/affective-ranking.mjs
 
 for (const relation of ['reason_for', 'condition_for']) test(`recall carries scoped ${relation} without requiring its other endpoint in the response`, async t => {
   const { databasePath, database, repository } = temporaryDatabase();
-  const agentId = 'agent-test', scope = '两个月的夜班安排期间';
-  const rationale = '林说夜班后需要白天补觉，因此暂时无法安排练车。';
+  const agentId = 'agent-test';
+  const person = repository.ensureActorEntity({ agentId, actorRole: 'user', actorKey: 'lin', displayName: '林岚' }).entity;
+  const personText = suffix => ({ text: '用户' + suffix,
+    personSpans: [{ start_utf16: 0, end_utf16: 2, entity_id: person.id }] });
+  const scope = personText('两个月的夜班安排期间');
+  const rationale = personText('说夜班后需要白天补觉，因此暂时无法安排练车。');
   const input = { agentId, sourceKind: 'conversation', externalId: 'night-shift',
     content: '林说：这两个月排夜班，白天要补觉，所以先暂停驾驶课程，等排班调整后再考虑。' };
   const source = repository.upsertSource(input);
@@ -26,13 +30,20 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
   }
   const proposal = proposeMemoryRelation(repository, { agentId, relation, fromMemoryId: 'shift', toMemoryId: 'pause',
     scope, rationale, evidenceSourceIds: [source.id], weight: 1, confidence: 1 });
+  assert.deepEqual(repository.getEdge(agentId, proposal.result_edge_id).metadata.personSpans,
+    { scope: scope.personSpans, rationale: rationale.personSpans });
+  if (relation === 'condition_for') {
+    database.prepare("UPDATE memory_edges SET metadata_json=json_remove(metadata_json, '$.personSpans') WHERE id=?")
+      .run(proposal.result_edge_id);
+  }
   const original = repository.getMemory('pause');
   database.close();
   const search = extra => retrieveMemories({ databasePath, agentId, query: '驾驶课程',
     options: { execution: 'inline', maximumContextMemories: 1, ...extra } });
   const first = await search();
   assert.deepEqual(first.records.map(record => record.memoryId), ['pause']);
-  assert.ok(first.context.includes(scope)); assert.ok(first.context.includes(rationale));
+  assert.match(first.context, /林岚两个月的夜班安排期间/u);
+  assert.match(first.context, /林岚说夜班后需要白天补觉/u);
   assert.equal(first.graph.relations[0].relation, relation);
   assert.deepEqual(first.graph.relations[0].evidenceSourceIds, [source.id]);
   const excluded = await search({ excludedMemoryIds: ['shift'] });
@@ -44,7 +55,7 @@ for (const relation of ['reason_for', 'condition_for']) test(`recall carries sco
   writable.close();
   const after = await search();
   assert.deepEqual(after.graph.relations, []);
-  assert.ok(!after.context.includes(rationale));
+  assert.doesNotMatch(after.context, /夜班后需要白天补觉/u);
 });
 
 test('recall exposes moderate applied explanations at the graph contribution threshold', async () => {
@@ -97,7 +108,8 @@ test('default recall keeps long original statements and returns factual metadata
     const output=renderRecallOutput({nodes},DEFAULT_RETRIEVAL_OPTIONS);
     assert.ok(output.context.includes(content));
     assert.ok(output.context.includes('Lin did not attend the camp.'));
-    assert.match(output.context,/事件日期：2026-10-20；获知时间：2026-10-21/u);
+    assert.match(output.context,/\[事件日期：2026-10-20\]/u);
+    assert.doesNotMatch(output.records.find(record => record.memoryId === 'summary').text, /获知时间|2026-10-21/u);
     assert.match(output.context,/推断：Lin/u);
     assert.doesNotMatch(output.context,/你想起|我记得|已解析|来源性质|状态性质/u);
     assert.equal(output.records.length,2);
@@ -169,7 +181,7 @@ test('compact attribution keeps each statement intact and distinguishes its subj
     for (const [body, authority, mode, expected] of [
       [named,'subject_firsthand','explicit',`自述：${named}`],
       [`2026-10-20，${named}`,'subject_firsthand','explicit',`自述：2026-10-20，${named}`],
-      [firstPerson,'subject_firsthand','explicit',`${name}自述：${firstPerson}`],
+      [firstPerson,'subject_firsthand','explicit',`自述（关于${name}）：${firstPerson}`],
       [named,'hearsay','explicit',`转述：${named}`],
       [firstPerson,'model_inference','inferred',`推断（关于${name}）：${firstPerson}`],
       [firstPerson,'unknown','imported',`关于${name}：${firstPerson}`],
@@ -419,6 +431,7 @@ test("recalls a pending Agent impression without graph propagation or learning e
     status: "archived",
     importance: 0.7,
     perspective: "agent",
+    knownAt: "2026-01-01T00:00:00.000Z",
     metadata: {
       provisional: true,
       epistemicStatus: "agent_impression",
@@ -439,21 +452,34 @@ test("recalls a pending Agent impression without graph propagation or learning e
   repository.linkMemoryEntity({ memoryId: 'provisional-go-impression', entityId: subject.id });
   database.close();
 
-  const recalled = await retrieveMemories({
+  const input = {
     databasePath,
     agentId: "agent-test",
     query: "我小时候学过围棋吗",
+    now: "2027-01-01T00:00:00.000Z",
     queryPerspective: {
       speakerRole: "user",
       speakerKey: "user",
       addresseeRole: "agent",
       addresseeKey: "agent-test",
     },
-  });
+  };
+  const naturalDecay = { enabled: true, configurationVersion: "test-natural-decay-v3",
+    floor: 0.88, scaleDays: 30, decayExponent: 0.5, maximumScoreReduction: 0.04 };
+  const recalled = await retrieveMemories({ ...input, options: { naturalDecay } });
+  const withoutDecay = await retrieveMemories(input);
   assert.equal(recalled.status, "ready");
   assert.equal(recalled.candidates[0].memoryId, "provisional-go-impression");
   assert.equal(recalled.candidates[0].provisional, true);
   assert.equal(recalled.candidates[0].provisionalReview.reviewDecisionId, decision.id);
+  const candidate = recalled.candidates[0];
+  const adjustment = candidate.naturalDecay.scoreAdjustment;
+  assert.equal(candidate.naturalDecay.ageDays, 365);
+  assert.equal(candidate.naturalDecay.bypassed, false);
+  assert.ok(adjustment < 0);
+  assert.ok(Math.abs(candidate.score - (withoutDecay.candidates[0].score
+    + candidate.provisionalReview.scoreMultiplier * adjustment)) < 1e-12);
+  assert.equal(recalled.trace.metadata.naturalDecay.adjustedCandidateCount, 1);
   assert.ok(recalled.candidates[0].routeMatches.some(route => route.route === 'bm25'));
   assert.match(recalled.context, /推断[：（]/u);
   assert.ok(recalled.context.includes('Agent 猜测用户小时候学过围棋。'));
@@ -1295,6 +1321,7 @@ test('goal search and rendering use a known deadline when the recording time is 
   try {
     const goal = repository.upsertMemory({ id: 'deadline', agentId: 'agent-test', kind: 'plan', layer: 'semantic',
       stateFamily: 'goal', content: '整理初稿。', subjectRole: 'user', subjectKey: 'user',
+      recordedAt: '2026-12-02T00:00:00.000Z',
       metadata: { sourceTimeKnown: false, reportedStateDraft: {
         goalClaim: { text: '整理初稿。', deadlineDate: '2026-12-05', timeReference: '最晚 2026-12-05' },
       } },
@@ -1303,7 +1330,13 @@ test('goal search and rendering use a known deadline when the recording time is 
     assert.equal(memoryRecordedCalendarDate(goal, 'Asia/Shanghai'), '');
     assert.ok(memoryWithinCalendarWindow(goal, { startDate: '2026-12-05', endDate: '2026-12-05' }, 'Asia/Shanghai'));
     const output = renderRecallOutput({ nodes: [goal] }, { timeZone: 'Asia/Shanghai', maximumContextChars: 1500 });
-    assert.match(output.context, /最晚 2026-12-05/u);
+    assert.match(output.context, /日期：2026-12-05/u);
+    assert.doesNotMatch(output.context, /最晚/u);
+
+    const datedPlan = { ...goal, metadata: { reportedStateDraft: goal.metadata.reportedStateDraft,
+      eventTimeRange: { startDate: '2026-12-01', endDate: '2026-12-31', precision: 'month' } } };
+    assert.ok(memoryWithinCalendarWindow(datedPlan, { startDate: '2026-12-01', endDate: '2026-12-31' }, 'Asia/Shanghai'));
+    assert.ok(!memoryWithinCalendarWindow(datedPlan, { startDate: '2026-12-05', endDate: '2026-12-05' }, 'Asia/Shanghai'));
   } finally { database.close(); }
 });
 
@@ -2182,11 +2215,11 @@ test("bypasses ordinary decay only when subject time entity and content all matc
       maximumReturnedCandidates: 5,
       naturalDecay: {
         enabled: true,
-        configurationVersion: "test-natural-decay-v2",
-        floor: 0.25,
+        configurationVersion: "test-natural-decay-v3",
+        floor: 0.88,
         scaleDays: 30,
         decayExponent: 0.5,
-        maximumScoreReduction: 0.12,
+        maximumScoreReduction: 0.04,
       },
     },
   });
@@ -2527,6 +2560,11 @@ test("bounds convergence-only route audit without hiding its total", async () =>
   assert.equal(result.seedRouting.convergenceCandidateCount, 15);
   assert.equal(result.seedRouting.candidates.length, 10);
   assert.equal(result.seedRouting.omittedConvergenceCandidateCount, 5);
+  const audited = await retrieveMemories({ databasePath, agentId: 'agent-test', query: '蓝色盒子在哪里',
+    options: { strongLexicalScore: 100, fullCandidateAudit: true } });
+  assert.equal(audited.seedRouting.candidates.length, 15);
+  assert.equal(audited.seedRouting.omittedConvergenceCandidateCount, 0);
+  assert.deepEqual(audited.records, result.records);
 });
 
 test("falls back to lexical retrieval and retains charged embedding failures", async t => {

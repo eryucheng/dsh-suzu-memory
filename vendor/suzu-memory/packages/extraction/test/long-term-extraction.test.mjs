@@ -1,6 +1,7 @@
 import { stateJudgmentFixture } from '../../analysis/test/state-judgment-fixture.mjs';
 import { createTestDirectory, closeAfterTests } from '../../../test/support/suite-resources.mjs';
 import { extractionModelFixture } from '../../../test/support/extraction-fixtures.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
 import assert from "node:assert/strict";
 import { processStateAnalysisRequest } from "@suzu-memory/analysis";
 import { retrieveMemories } from "@suzu-memory/retriever";
@@ -23,8 +24,11 @@ import {
   buildLongTermExtractionInput,
   buildLongTermExtractionRequest,
   loadLongTermExtractionSystemPrompt,
-  collectExtractionActors, createExtractionPersonModel,
+  collectExtractionActors, createExtractionPersonModel, mapExtractionDraft,
   detectExtractionLanguage,
+  decodeLongTermExtractionOutput,
+  inspectDecodedLongTermExtraction,
+  inspectGeneratedLongTermExtraction,
   parseGeneratedLongTermExtraction,
   normalizeGeneratedLongTermExtraction,
   resolveExtractionParticipant,
@@ -81,15 +85,376 @@ test('separate extraction calls archive their P1 as distinct stable entities', t
   assert.notEqual(...saved);
 });
 
+test('fictional conversations archive and recall the same host actors within each world', async () => {
+  const root = createTestDirectory(path.join(os.tmpdir(), 'suzu-story-archive-'));
+  const database = closeAfterTests(openMemoryDatabase(path.join(root, 'memory.db')));
+  const repository = new MemoryRepository(database);
+  const agentId = 'story-archive';
+  const identity = { agentId, companionId: 'melanie', companionName: 'Melanie', primaryUserId: 'caroline', primaryUserName: 'Caroline' };
+  const save = (id, worldId, worldFrame, activity, reality) => {
+    const built = buildLongTermExtractionInput({ repository, identity, messages: [{ id, worldId, worldFrame,
+      role: 'user', speaker: 'Caroline', text: `Melanie and I ${activity}.`, timestamp: '2026-10-10T08:00:00Z' }] });
+    const refs = new Map(Object.entries(built.personModel.people).map(([ref, [, name]]) => [name, ref]));
+    const [user, companion] = [refs.get('Caroline'), refs.get('Melanie')];
+    const draft = { classification: { category: 'event' }, subject: { ref: user },
+      actors: [{ role: 'participant', person: { ref: companion } }], title: activity,
+      content: `⟦${user}⟧ and ⟦${companion}⟧ ${activity}.`, ...(reality !== undefined && { reality }),
+      evidenceMode: 'explicit', temporalState: 'historical', revisionAction: 'add', confidence: 1, importance: .7,
+      sourceRefs: [built.messages[0].memoryRef] };
+    const expectedReality = worldFrame === 'relational' ? 'real' : 'fictional';
+    const { memories } = normalizeGeneratedLongTermExtraction({ memories: [draft] }, built);
+    assert.equal(memories[0].reality, expectedReality);
+    const archived = archiveLongTermEvidence({ repository, agentId, identity, batchId: id, messages: built.messages,
+      generatedMemories: memories, recordedAt: '2026-10-10T08:01:00Z' });
+    assert.equal(archived.memoriesStored, 1);
+    const memoryId = archived.candidateResults[0].memoryId;
+    const stored = repository.getMemory(memoryId);
+    assert.equal(stored.subject_key, 'caroline');
+    assert.deepEqual([stored.reality, stored.world_id, stored.world_frame], [expectedReality, worldId, worldFrame]);
+    assert.equal(repository.listMemorySources(memoryId)[0].content, `Melanie and I ${activity}.`);
+    return { memoryId, people: repository.listMemoryPersonSpans(memoryId).content.map(span => span.entity_id) };
+  };
+  const ordinary = save('ordinary', 'home', 'relational', 'visited the orchard');
+  const story = save('first', 'lake', 'fictional', 'lit a blue lantern', 'real');
+  const other = save('other', 'garden', 'fictional', 'lit a red lantern');
+  const later = save('later', 'lake', 'fictional', 'sailed across the lake', null);
+  assert.deepEqual(later.people, story.people);
+  assert.equal(new Set([...ordinary.people, ...story.people, ...other.people]).size, 6);
+  database.close();
+
+  const recall = await retrieveMemories({ databasePath: path.join(root, 'memory.db'), agentId, query: 'Caroline blue lantern',
+    world: { id: 'lake', frame: 'fictional' }, now: '2026-10-10T09:00:00Z' });
+  assert.ok(recall.records.some(record => record.memoryId === story.memoryId));
+  assert.ok(recall.records.every(record => record.memoryId !== other.memoryId && record.memoryId !== ordinary.memoryId));
+  assert.match(recall.context, /Caroline.*Melanie.*blue lantern/u);
+  const selected = await retrieveMemories({ databasePath: path.join(root, 'memory.db'), agentId, query: 'lit a blue lantern',
+    personEntityIds: [story.people[0]], world: { id: 'lake', frame: 'fictional' }, now: '2026-10-10T09:00:00Z' });
+  assert.ok(selected.records.some(record => record.kind === 'utterance' && record.text.includes('Melanie and I lit a blue lantern.')));
+  assert.ok(selected.records.every(record => record.world.worldId === 'lake'));
+});
+
+test('an in-world draft can only use person references from its source world', () => {
+  const identity = { companionId: 'suzu', companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
+  const worlds = [['home', 'relational'], ['lake', 'fictional'], ['garden', 'fictional']];
+  const built = buildLongTermExtractionInput({ identity, messages: worlds.map(([worldId, worldFrame]) => ({
+    id: worldId, worldId, worldFrame, role: 'user', speaker: 'Lin', text: 'I carried a lantern.',
+    timestamp: '2026-10-10T08:00:00Z',
+  })) });
+  const lin = built.participants.find(person => person.actorRole === 'user');
+  const [home, lake, garden] = built.messages.map(message => built.personModel.reference(lin, message));
+  assert.equal(new Set([home, lake, garden]).size, 3);
+  const draft = { title: 'Lantern', content: `⟦${lake}⟧ carried a lantern.`, subject: { ref: lake },
+    classification: { category: 'event' }, reality: 'real', evidenceMode: 'explicit', temporalState: 'completed',
+    confidence: 1, importance: 0.7, sourceRefs: [built.messages[1].memoryRef] };
+  const normalize = memory => normalizeGeneratedLongTermExtraction({ memories: [memory] }, built).memories[0];
+  const local = normalize(draft);
+  assert.equal(local.reality, 'fictional');
+  assert.deepEqual(local.personSpans.content.map(span => span.entity_id), [local.subjectEntityId]);
+  for (const ref of [home, garden]) {
+    assert.throws(() => normalize({ ...draft, subject: { ref } }), /Unassigned person reference/u);
+    assert.throws(() => normalize({ ...draft, content: `⟦${ref}⟧ carried a lantern.` }), /Unassigned person reference/u);
+  }
+  assert.throws(() => normalize({ ...draft, sourceRefs: [built.messages[0].memoryRef] }), /Unassigned person reference/u);
+});
+
+const evidenceEvent = { classification: { category: 'event' }, title: '试读会', subject: { ref: 'P2' }, actors: [],
+  reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', confidence: 1, importance: 0.7,
+  evidence: ['M0001'] };
+
+test('real dialogue keeps its speakers and separates them from characters in each narrative world', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = dialogueOwner;
+  const seen = new Set();
+  for (const [reality, worldFrame, prefix] of [['fictional', 'fictional', '故事里'], ['hypothetical', 'hypothetical', '假设'], ['dream', 'dream', '我梦见']]) {
+    const text = `${prefix}，同名的 Lin 举起了蓝灯。`;
+    const built = buildLongTermExtractionInput({ repository, identity: { ...dialogueIdentity, agentId }, messages: [{
+      id: reality, role: 'user', speaker: 'Lin', timestamp: '2026-06-25T09:00:00Z', worldId: 'room', worldFrame: 'relational', text,
+    }] });
+    const draft = { entities: [{ ref: 'E1', name: 'Lin', aliases: [], kind: 'person', evidence: { sourceRef: 'M0001.2', quote: 'Lin' } }],
+      memories: [{ ...evidenceEvent, reality, content: `⟦P2⟧说${prefix}的⟦E1⟧举起了蓝灯。`, actors: [{ role: 'participant', person: { ref: 'E1' } }] }] };
+    const { memories } = normalizeGeneratedLongTermExtraction(draft, built);
+    const report = archiveLongTermEvidence({ repository, agentId, identity: dialogueIdentity, batchId: reality, messages: built.messages, generatedMemories: memories });
+    assert.equal(report.memoriesStored, 1);
+    const memoryId = report.candidateResults[0].memoryId;
+    const stored = repository.getMemory(memoryId);
+    assert.deepEqual([stored.reality, stored.world_frame], [reality === 'dream' ? 'fictional' : reality, worldFrame]);
+    assert.match(stored.content, /^Lin说.*的Lin举起了蓝灯。$/u);
+    assert.equal(repository.listMemorySources(memoryId)[0].content, text);
+    const origin = repository.getActorEntityBinding({ agentId, actorRole: 'user', actorKey: 'lin' }).entity_id;
+    const [character] = repository.listMemoryPersonSpans(memoryId).content.map(span => span.entity_id);
+    assert.deepEqual(repository.listMemoryPersonSpans(memoryId).content.map(span => span.start_utf16), [stored.content.lastIndexOf('Lin')]);
+    assert.notEqual(character, origin);
+    assert.equal(repository.getEntity(agentId, character).metadata.world.world_frame, worldFrame);
+    assert.ok(repository.listMemoryEntities(memoryId).some(entity => entity.id === origin));
+    seen.add(character);
+  }
+  assert.equal(seen.size, 3);
+});
+
+test('narrative source people come from the primary evidence window and its supplied context', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const message = (id, sender, text) => ({ id, role: sender.kind === 'local-user' ? 'user' : 'other',
+    speaker: sender.name, timestamp: '2026-06-25T09:00:00Z', text,
+    eventSource: { recipientAgentId: dialogueOwner, sender, topology: { participants: [] } } });
+  const lin = { id: 'lin', kind: 'local-user', name: 'Lin' };
+  const chen = { id: 'chen', kind: 'remote-user', name: '陈明' };
+  const xu = { id: 'xu', kind: 'remote-user', name: '许文' };
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository, archiveWindows: [
+    { id: 'A', messages: [message('a', lin, '我梦见小雨拿走了一张车票。')],
+      previousContextMessages: [message('context', xu, '我在听。')] },
+    { id: 'B', messages: [message('b', chen, '我今天到了南岗图书室。')] },
+  ] });
+  const ref = key => built.personModel.reference(built.participants.find(person => person.actorKey === key), built.messages[0]);
+  const entities = [{ ref: 'E1', kind: 'person', name: '小雨', aliases: [], evidence: { sourceRef: 'M0001', quote: '小雨' } }];
+  const draft = { ...evidenceEvent, reality: 'dream', subject: { ref: ref('lin') },
+    entityRefs: ['E1'], content: `向⟦${ref('xu')}⟧讲述梦里⟦E1⟧拿走车票的经过。` };
+  const normalize = memory => normalizeGeneratedLongTermExtraction({ entities, memories: [memory] }, built).memories[0];
+  assert.ok(ref('chen'));
+  assert.throws(() => normalize({ ...draft, subject: { ref: ref('chen') } }), /Unassigned person reference/u);
+  const memory = normalize(draft);
+  const report = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+    messages: built.messages, generatedMemories: [memory], batchId: 'window-source' });
+  const [{ memoryId, status }] = report.candidateResults;
+  assert.equal(status, 'created');
+  assert.deepEqual(repository.listMemoryEntities(memoryId).map(entity => entity.canonical_name).sort(), ['Lin', '小雨', '许文']);
+  const [{ start_utf16: start, end_utf16: end }] = repository.listMemoryPersonSpans(memoryId).content;
+  assert.equal(repository.getMemory(memoryId).content.slice(start, end), '小雨');
+});
+
+test('one form-of-address occurrence cannot bind two different names', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository,
+    messages: [{ id: 'coach', role: 'user', text: '教练先来了。', timestamp: '2026-06-25T09:00:00Z' }] });
+  const entities = ['张三', '李四'].map((name, index) => ({ ref: 'E' + (index + 1), name, kind: 'person',
+    aliases: ['教练'], evidence: { sourceRef: 'M0001', quote: '教练' } }));
+  const candidate = { ...evidenceEvent, content: '教练先来了。', entityRefs: ['E1', 'E2'] };
+  const both = inspectGeneratedLongTermExtraction({ entities, memories: [candidate] }, built);
+  assert.equal(both.output.memories.length, 0);
+  assert.match(both.failures[0].error.message, /缺少可定位/u);
+  const separate = inspectGeneratedLongTermExtraction({ entities,
+    memories: entities.map(entity => ({ ...candidate, subject: { ref: entity.ref }, entityRefs: [entity.ref] })) }, built);
+  assert.equal(separate.output.memories.length, 0);
+  assert.deepEqual(separate.failures.map(failure => failure.index), [0, 1]);
+  const claim = entity => ({ entities: [entity], memories: [{ ...candidate, subject: { ref: entity.ref }, entityRefs: [entity.ref] }] });
+  const accepted = normalizeGeneratedLongTermExtraction(claim(entities[0]), built);
+  const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+    messages: built.messages, generatedMemories: accepted.memories, batchId: 'one-coach' });
+  assert.equal(saved.candidateResults[0].status, 'created');
+  assert.throws(() => normalizeGeneratedLongTermExtraction(claim(entities[1]), built), /缺少可定位/u);
+});
+
+test('long and short quotes compete for the same form of address without changing the stored quotation', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const messages = [{ id: 'coach', role: 'user', text: '那位教练先到车站。' }];
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository, messages });
+  const entities = [['张三', '教练'], ['李四', '那位教练']].map(([name, quote], index) => ({
+    ref: 'E' + (index + 1), name, kind: 'person', aliases: ['教练'], evidence: { sourceRef: 'M0001', quote },
+  }));
+  const memories = entities.map(({ ref }) => ({
+    ...evidenceEvent, subject: { ref }, content: messages[0].text, entityRefs: [ref],
+  }));
+  const { output, failures } = inspectGeneratedLongTermExtraction({ entities, memories }, built);
+  assert.deepEqual(output.memories, []);
+  assert.deepEqual(failures.map(failure => failure.index), [0, 1]);
+
+  const claim = index => ({ entities: [entities[index]], memories: [memories[index]] });
+  const longQuote = normalizeGeneratedLongTermExtraction(claim(1), built);
+  assert.deepEqual(longQuote.memories[0].entityMentions[0].evidence, {
+    sourceRef: 'M0001', quote: '那位教练', start_utf16: 0, end_utf16: 4,
+  });
+  const shortQuote = normalizeGeneratedLongTermExtraction(claim(0), built);
+  const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+    messages: built.messages, generatedMemories: shortQuote.memories, batchId: 'recorded-coach' });
+  assert.equal(saved.candidateResults[0].status, 'created');
+  assert.throws(() => normalizeGeneratedLongTermExtraction(claim(1), built), /缺少可定位/u);
+});
+
+test('two fragments of one message can identify one person while keeping separate quote offsets', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const text = '小林进来了。小林坐下了。';
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository,
+    messages: [{ id: 'lin-twice', role: 'user', speaker: 'Lin', text, timestamp: '2026-06-25T09:00:00Z' }] });
+  const normalize = index => normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E' + index, name: '小林', kind: 'person', aliases: [],
+      evidence: { sourceRef: 'M0001.' + index, quote: '小林' } }],
+    memories: [{ ...evidenceEvent, subject: { ref: 'E' + index }, content: index === 1 ? '小林进来了。' : '小林坐下了。' }],
+  }, built).memories[0];
+  const first = normalize(1), second = normalize(2);
+  assert.deepEqual([first, second].map(memory => {
+    const { start_utf16, end_utf16 } = memory.entityMentions[0].evidence;
+    return [start_utf16, end_utf16];
+  }), [[0, 2], [text.lastIndexOf('小林'), text.lastIndexOf('小林') + 2]]);
+  const report = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+    messages: built.messages, generatedMemories: [first, second], batchId: 'one-person-two-quotes' });
+  assert.deepEqual(report.candidateResults.map(result => result.status), ['created', 'created']);
+  const subjects = report.candidateResults.map(({ memoryId }) => repository.getMemory(memoryId).subject_key);
+  assert.ok(subjects[0]);
+  assert.equal(subjects[0], subjects[1]);
+});
+
+test('name quotes in separate fragments preserve identities distinguished by the parent message', async t => {
+  for (const [first, second, names, secondQuote = names[1]] of [
+    ['小林先到。', '另一个小林后来到。', ['小林', '小林']],
+    ['小林先到。', '另一个叫小林的人后来到。', ['小林', '小林'], '另一个叫小林的人'],
+    ['小林先到。', '另一位小林后来到。', ['小林', '小林']],
+    ['小林先到。', '第二个小林后来到。', ['小林', '小林']],
+    ['小林先到。', '另外一个小林后来到。', ['小林', '小林']],
+    ['Mira came first.', ' Another Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' Another person named Mira came much later.', ['Mira', 'Mira'], 'Another person named Mira'],
+    ['Mira came first.', ' The other Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' A second Mira came much later.', ['Mira', 'Mira']],
+    ['Mira came first.', ' Mira (the other one) came much later.', ['Mira', 'Mira']],
+    ['李荔先进去。', '李莉后来坐下。', ['李荔', '李莉']],
+  ]) {
+    await t.test(first + second, t => {
+      const database = openMemoryDatabase(':memory:');
+      t.after(() => database.close());
+      const repository = new MemoryRepository(database);
+      const built = buildLongTermExtractionInput({ identity: dialogueIdentity, repository,
+        messages: [{ id: 'two-people', role: 'user', text: first + second }] });
+      const entities = names.map((name, index) => ({
+        ref: 'E' + (index + 1), kind: 'person', name, aliases: [],
+        evidence: { sourceRef: 'M0001.' + (index + 1), quote: index === 0 ? name : secondQuote },
+      }));
+      const payload = { entities, memories: entities.map(({ ref }, index) => ({
+        ...evidenceEvent, content: index ? second.trimStart() : first, subject: { ref },
+      })) };
+      const { memories } = normalizeGeneratedLongTermExtraction(payload, built);
+      const ids = memories.map(memory => memory.entityMentions[0].entityId);
+      assert.notEqual(ids[0], ids[1]);
+      assert.equal(memories[1].entityMentions[0].evidence.quote, secondQuote);
+      const saved = archiveLongTermEvidence({ repository, agentId: dialogueOwner, identity: dialogueIdentity,
+        messages: built.messages, generatedMemories: memories, batchId: 'two-people' });
+      assert.deepEqual(saved.candidateResults.map(result => result.status), ['created', 'created']);
+      const subjects = saved.candidateResults.map(({ memoryId }) => repository.getMemory(memoryId).subject_key);
+      assert.notEqual(subjects[0], subjects[1]);
+    });
+  }
+});
+
+test('E and P references in prose share the same escape protocol through draft round trips', () => {
+  const built = buildLongTermExtractionInput({ identity: dialogueIdentity,
+    messages: [{ id: 'literal', role: 'user', speaker: 'Lin', text: '小林看到纸上有 ⟦E1⟧ 和 ⟦P2⟧。' }] });
+  const entities = [{ ref: 'E1', kind: 'person', name: '小林', aliases: [], evidence: { sourceRef: 'M0001', quote: '小林' } }];
+  const content = String.raw`⟦P2⟧听说⟦E1⟧看到纸上有 \⟦E1\⟧ 和 \⟦P2\⟧。`;
+  const draft = { entities, memories: [{ ...evidenceEvent, entityRefs: ['E1'], content }] };
+  const stored = JSON.parse(JSON.stringify(mapExtractionDraft(draft, built.personModel)));
+  const restored = mapExtractionDraft(stored, built.personModel, { toWire: true });
+  for (const candidate of [draft, restored]) {
+    const [memory] = normalizeGeneratedLongTermExtraction(candidate, built).memories;
+    assert.equal(memory.content, '用户听说小林看到纸上有 ⟦E1⟧ 和 ⟦P2⟧。');
+    assert.deepEqual(memory.personSpans.content.map(span => memory.content.slice(span.start_utf16, span.end_utf16)), ['用户', '小林']);
+  }
+});
+
+test('the second reading records both participants and resolves repeated anchors to original spans', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database), agentId = dialogueOwner;
+  const text = '第二次试读会今儿在南岗社区图书室办的，林潇和顾南星都来了。林潇带了旧报纸的线索过来，顾南星负责打孔装订，忙了一下午。';
+  const built = buildLongTermExtractionInput({ repository, identity: { ...dialogueIdentity, agentId }, messages: [{
+    id: '231', role: 'user', speaker: 'Lin', timestamp: '2026-06-25T09:00:00Z', text,
+  }] });
+  const entities = ['林潇', '顾南星', '南岗社区图书室'].map((name, index) => ({ ref: `E${index + 1}`, kind: index < 2 ? 'person' : 'place', name, aliases: [],
+    evidence: { sourceRef: 'M0001', quote: name } }));
+  const draft = { entities, memories: [{ ...evidenceEvent, title: '第二次试读会', entityRefs: ['E1', 'E2', 'E3'],
+    content: '第二次试读会在南岗社区图书室举办。⟦E1⟧带来旧报纸的线索，⟦E2⟧负责打孔装订。',
+    actors: ['E1', 'E2'].map(ref => ({ role: 'participant', person: { ref } })) }] };
+  const { memories } = normalizeGeneratedLongTermExtraction(draft, built);
+  const report = archiveLongTermEvidence({ repository, agentId, identity: dialogueIdentity, batchId: 'turn-231', messages: built.messages, generatedMemories: memories });
+  assert.equal(report.memoriesStored, 1);
+  const memoryId = report.candidateResults[0].memoryId;
+  assert.match(repository.getMemory(memoryId).content, /南岗社区图书室.*林潇带来旧报纸的线索，顾南星负责打孔装订/u);
+  assert.deepEqual(repository.listMemoryEntities(memoryId).map(entity => entity.canonical_name).sort(), ['Lin', '南岗社区图书室', '林潇', '顾南星'].sort());
+  assert.equal(repository.listMemorySources(memoryId)[0].content, text);
+  for (const person of memories[0].entityMentions.filter(item => item.kind === 'person')) {
+    assert.equal(person.evidence.start_utf16, text.indexOf(person.name));
+  }
+  const [first, ...others] = entities;
+  const addressed = normalizeGeneratedLongTermExtraction({ ...draft, entities: [
+    { ...first, evidence: { sourceRef: 'M0001.3', quote: '林潇带了旧报纸的线索' } }, ...others,
+  ] }, built).memories[0].entityMentions[0];
+  assert.equal(addressed.evidence.start_utf16, text.lastIndexOf('林潇'));
+  assert.equal(addressed.evidence.fragmentRef, 'M0001.3');
+});
+
+test('repeated anchors preserve distinct homophones and require an exact, unambiguous quotation', () => {
+  const text = '楼下李荔的水果店开门了。李荔42了，开水果店的。李莉是我的表妹，她们同音不同人。';
+  const build = text => buildLongTermExtractionInput({ messages: [{ id: 'names', role: 'user', speaker: 'Lin', text }] });
+  const built = build(text);
+  const declaration = (ref, name, quote = name) => ({ ref, kind: 'person', name, aliases: [], evidence: { sourceRef: 'M0001', quote } });
+  const draft = { ...evidenceEvent, content: '李荔42岁并开水果店。李莉是表妹。', entityRefs: ['E1', 'E2'] };
+  const normalize = (entities, context = built, memory = draft) => normalizeGeneratedLongTermExtraction({ entities, memories: [memory] }, context).memories[0];
+  const [owner, cousin] = normalize([declaration('E1', '李荔'), declaration('E2', '李莉')]).entityMentions;
+  assert.notEqual(owner.entityId, cousin.entityId);
+  assert.throws(() => normalize([declaration('E1', '李荔', '李莉'), declaration('E2', '李莉')]), /锚点应对应姓名/u);
+  assert.throws(() => normalize([{ ...declaration('E1', '李荔', '李莉'), aliases: ['李莉'] }, declaration('E2', '李莉')]), /锚点应对应姓名/u);
+  assert.throws(() => normalize([declaration('E1', '李荔', '李荔四十二岁'), declaration('E2', '李莉')]), /引文应逐字出现/u);
+  assert.throws(() => normalize([declaration('E1', '李荔')], build('两个同名的李荔都来了。社区的李荔先走了。'), { ...draft, entityRefs: ['E1'] }), /缺少可定位/u);
+  const sharedQuote = '李荔和李莉都来了';
+  const shared = normalize([declaration('E1', '李荔', sharedQuote), declaration('E2', '李莉', sharedQuote)], build(sharedQuote));
+  assert.notEqual(shared.entityMentions[0].entityId, shared.entityMentions[1].entityId);
+  const mixed = buildLongTermExtractionInput({ messages: [
+    { id: 'real', role: 'user', speaker: 'Lin', worldId: 'room', worldFrame: 'relational', text: '这一幕发生在故事里。' },
+    { id: 'story', role: 'user', speaker: 'Lin', worldId: 'room', worldFrame: 'fictional', text },
+  ] });
+  const crossWorld = { ...declaration('E1', '李荔'), evidence: { sourceRef: 'M0002', quote: '李荔' } };
+  assert.throws(() => normalize([crossWorld], mixed, { ...draft, reality: 'fictional', entityRefs: ['E1'] }), /缺少可定位/u);
+});
+
+test('entityRefs drops only verified duplicate people and keeps P identities across repair requests', () => {
+  const { built, request } = buildLongTermExtractionRequest({ messages: [{ id: 'tickets', role: 'user', speaker: 'Lin', text: 'Suzu and I found the ticket.' }] });
+  assert.match(request.modelSchema.properties.memories.items.properties.entityRefs.description, /only E references declared/u);
+  assert.match(request.modelSchema.properties.memories.items.properties.classification.description, /category from the memory category enum/u);
+  const entities = [{ ref: 'E1', kind: 'object', name: 'ticket', aliases: [] }];
+  const draft = { ...evidenceEvent, content: '⟦P1⟧ and Lin found the ticket.', entityRefs: ['P1', 'E1', 'P2'] };
+  const parse = memory => parseGeneratedLongTermExtraction({ entities, memories: [memory] }, built).memories[0];
+  assert.deepEqual(parse(draft).entityRefs, ['E1']);
+  assert.throws(() => parse({ ...draft, content: 'Lin found the ticket.' }), /invalid entity reference/u);
+  assert.throws(() => parse({ ...draft, content: '\\⟦P1\\⟧ is printed on the ticket.' }), /invalid entity reference/u);
+  assert.throws(() => parse({ ...draft, entityRefs: ['P42'] }), /invalid entity reference/u);
+  assert.throws(() => parse({ ...draft, classification: { category: 'support' } }), /category.*support/u);
+  const relationship = { ...draft, content: 'Lin agreed to use first names.', entityRefs: ['P1', 'E1'],
+    classification: { category: 'relationship', key: 'first-names', label: 'First names',
+      target: { counterpart: { ref: 'P1' }, dimension: 'naming' } } };
+  const relationshipSchema = request.modelSchema.properties.memories.items.properties.classification.anyOf
+    .find(entry => entry.properties.category.enum.includes('relationship'));
+  assert.match(relationshipSchema.properties.target.properties.counterpart.description, /different person from subject/u);
+  assert.deepEqual(parse(relationship).entityRefs, ['E1']);
+  assert.equal(normalizeGeneratedLongTermExtraction({ entities, memories: [relationship] }, built).memories[0]
+    .stateTarget.counterpartEntityId, built.personModel.entityId('P1'));
+  assert.throws(() => parse({ ...relationship, subject: { ref: 'P1' } }), /other participant/u);
+  const archived = mapExtractionDraft({ entities, memories: [draft] }, built.personModel);
+  const rebased = buildLongTermExtractionInput({ messages: [{ id: 'story', role: 'user', speaker: 'Lin', text: 'I found a lantern.',
+    worldId: 'story', worldFrame: 'fictional' }, { id: 'tickets', role: 'user', speaker: 'Lin', text: 'Suzu and I found the ticket.' }] });
+  const repairDraft = mapExtractionDraft({ ...archived, memories: [{ ...archived.memories[0], evidence: ['M0002'] }] }, rebased.personModel, { toWire: true });
+  assert.notEqual(repairDraft.memories[0].subject.ref, draft.subject.ref);
+  assert.deepEqual(parseGeneratedLongTermExtraction(repairDraft, rebased).memories[0].entityRefs, ['E1']);
+  const legacy = mapExtractionDraft({ entities, memories: [draft] }, null);
+  assert.throws(() => parse(mapExtractionDraft(legacy, built.personModel, { toWire: true }).memories[0]), /invalid entity reference/u);
+});
+
 test('extraction requires the memory world and derives actor confidence', async t => {
   const database = openMemoryDatabase(':memory:');
   t.after(() => database.close());
   const repository = new MemoryRepository(database);
   const identity = { companionId: 'owner', companionName: 'Suzu', primaryUserId: 'lin', primaryUserName: 'Lin' };
   const { request, built } = buildLongTermExtractionRequest({ identity,
-    systemPrompt: loadLongTermExtractionSystemPrompt(),
     messages: [{ id: 'walk', role: 'user', speaker: 'Lin', text: 'Suzu and I walked to the pier.',
       timestamp: '2026-11-10T08:00:00Z' }] });
+  assert.doesNotMatch(request.systemPrompt, /\p{Script=Han}/u);
+  assert.match(request.modelInput, /【Output language: English】[\s\S]*I walked to the pier\./u);
+  assert.doesNotMatch(JSON.stringify(request.modelSchema), /\p{Script=Han}/u);
+  assert.doesNotMatch(request.modelInput, /\p{Script=Han}/u);
   const draft = { classification: { category: 'event', revisionAction: null }, subject: { ref: 'P2' },
     evidence: ['M0001'], title: 'Walk to the pier', content: 'Lin and Suzu walked to the pier.',
     actors: [{ role: 'participant', person: { ref: 'P1' } }], reality: 'real', evidenceMode: 'explicit',
@@ -100,14 +465,12 @@ test('extraction requires the memory world and derives actor confidence', async 
     fetchImpl: async (_url, { body }) => {
       calls++;
       const payload = JSON.parse(body);
-      const modelSchema = JSON.parse(payload.messages[0].content.split('\n').at(-1));
-      assert.ok(!Object.hasOwn(modelSchema.properties, 'causalExcerpts'));
-      const item = modelSchema.properties.memories.items;
-      assert.ok(item.required.includes('reality'));
-      assert.equal(item.properties.reality.type, 'string');
-      assert.deepEqual(item.properties.reality.enum, [...REALITY_STATES, 'dream']);
-      assert.deepEqual(new Set(item.properties.actors.items.required), new Set(['role', 'person']));
-      assert.deepEqual(new Set(Object.keys(item.properties.actors.items.properties)), new Set(['role', 'person']));
+      const contract = modelOutputContract(payload);
+      assert.deepEqual(modelOutputFields(payload), new Set(['entities', 'memories']));
+      assert.ok(contract.includes(`reality: ${[...REALITY_STATES, 'dream'].map(value => JSON.stringify(value)).join(' | ')}`));
+      const actors = contract.slice(contract.indexOf('actors: Array<'), contract.indexOf('reality: '));
+      assert.match(actors, /\brole: .*\bperson: /su);
+      assert.doesNotMatch(actors, /\bconfidence\??: /u);
       return Response.json({ choices: [{ message: { content: JSON.stringify({ entities: null, memories: [{ ...draft, entityRefs: null }] }) } }] });
     },
   });
@@ -121,7 +484,6 @@ test('extraction requires the memory world and derives actor confidence', async 
   assert.equal(defaults.reality, 'real');
   assert.deepEqual(defaults.actors, []);
   assert.equal(parseGeneratedLongTermExtraction({ memories: [{ ...draft, reality: null }] }, built).memories[0].reality, 'real');
-  assert.throws(() => parseGeneratedLongTermExtraction({ memories: [{ ...draft, reality: 'dream' }] }, built), /Unassigned person reference/u);
   const dream = { ...draft, subject: { scope: 'world', name: '梦境' }, actors: [], reality: 'dream' };
   assert.equal(parseGeneratedLongTermExtraction({ memories: [dream] }, built).memories[0].reality, 'dream');
   const { memories } = normalizeGeneratedLongTermExtraction(output, built);
@@ -376,19 +738,21 @@ test("keeps each archive window in its detected language", () => {
     ],
   });
   assert.deepEqual(built.archiveWindows.map((window) => window.sourceLanguage), ["zh", "en", "mixed"]);
+  assert.match(built.modelInput, /^【输出语言：W0001：中文；W0002：English。[^】]+】/u);
   assert.match(built.modelInput, /I painted a sunrise last year/u);
   assert.match(built.modelInput, /我今天去了科技馆/u);
   assert.match(built.modelInput, /I loved the science exhibit/u);
   assert.doesNotMatch(built.modelInput, /\[source-language=/u);
 });
 
-test('a Chinese window supplies a default and preserves independent English evidence', () => {
+test('a dominant Chinese window retains both languages in its source text', () => {
   const built = buildLongTermExtractionInput({ messages: [
     { id: 'long-chinese', role: 'assistant', text: '今天一起整理了读书群的书单。'.repeat(30) },
     { id: 'short-chinese', role: 'user', text: '用 Codex' },
     { id: 'short-english', role: 'user', text: 'I prefer mysteries.' },
   ] });
   assert.equal(built.archiveWindows[0].sourceLanguage, 'zh');
+  assert.match(built.modelInput, /^【输出语言：中文】/u);
   assert.ok(built.messages.every(message => message.sourceLanguage === undefined));
   assert.match(built.modelInput, /用 Codex/u);
   assert.match(built.modelInput, /I prefer mysteries\./u);
@@ -451,7 +815,7 @@ test('captured speakers supply an unconfigured owner name to the extraction mode
     const owner = built.participants.find(person => person.actorRole === 'agent');
     assert.equal(owner.name, name);
     assert.equal(owner.actorKey, 'owner');
-    assert.ok(built.input.split('\n').includes(`记忆拥有者：${built.personModel.reference(owner)}`));
+    assert.ok(built.input.split('\n').includes(`Memory owner: ${built.personModel.reference(owner)}`));
     assert.equal(resolveExtractionActor({ ref: built.personModel.reference(owner) }, built).name, name);
   }
   assert.equal(collectExtractionActors([], { agentId: 'unnamed-owner' })[0].name, '未命名人物');
@@ -581,6 +945,77 @@ test('event action defaults preserve explicit actions and keep cancellation, sta
   assert.throws(() => parseGeneratedLongTermExtraction({ memories: [{ ...saved, sourceRefs: ['M0002'] }] }, built), /evidence/u);
 });
 
+test('first extraction describes calendar arguments and still accepts legacy absolute event times', () => {
+  const { built, request } = buildLongTermExtractionRequest({ timeZone: 'UTC', messages: [
+    { id: 'museum', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'My museum visit was yesterday at 13:00.' },
+  ] });
+  const timeOptions = request.modelSchema.properties.memories.items.properties.time.anyOf;
+  assert.ok(timeOptions.some(option => option.properties?.ref && option.properties?.through && option.properties?.clock));
+  assert.ok(timeOptions.some(option => option.type === 'string' && option.pattern));
+  assert.ok(timeOptions.some(option => option.type === 'null'));
+  assert.ok(timeOptions.every(option => !option.properties?.start && !option.properties?.end));
+  const event = { classification: { category: 'event' }, title: 'Museum visit', content: 'Lin visited the museum.',
+    subject: { name: 'Lin' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'completed',
+    time: { date: '2026-08-03', start: '2026-08-03T13:00:00Z', end: '2026-08-03T14:00:00Z' },
+    confidence: 1, importance: 0.5, sourceRefs: ['M0001'] };
+  const { memories: [memory] } = normalizeGeneratedLongTermExtraction({ memories: [event] }, built);
+  assert.deepEqual([memory.eventDate, memory.eventStart, memory.eventEnd],
+    ['2026-08-03', '2026-08-03T13:00:00.000Z', '2026-08-03T14:00:00.000Z']);
+});
+
+test('first extraction normalizes person references before the wire and identity checks', () => {
+  const { request, built } = buildLongTermExtractionRequest({ identity: { companionId: 'host', primaryUserId: 'lin', primaryUserName: 'Lin' },
+    messages: [{ id: 'walk', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'I walked with Mina after lunch.' }] });
+  const base = { classification: { category: 'event' }, title: 'Walk', content: 'Lin walked with Mina.',
+    actors: [{ role: 'participant', person: 'E1' }], subject: { ref: 'P2', name: 'Lin' },
+    reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null,
+    confidence: 1, importance: 0.5, evidence: ['M0001'] };
+  const entities = [{ ref: 'E1', kind: 'person', name: 'Mina', aliases: [], evidence: { sourceRef: 'M0001', quote: 'Mina' } }];
+  const memories = [base, { ...base, subject: 'E1', actors: [{ role: 'participant', person: 'P2' }] }, {
+    ...base, subject: 'P2', classification: { category: 'relationship', target: { counterpart: 'E1', dimension: 'trust' } },
+  }];
+  const parsed = validateMemoryTaskOutput(request, { entities, memories }).memories;
+  assert.deepEqual(parsed.map(memory => memory.subject), [{ ref: 'P2' }, { ref: 'E1' }, { ref: 'P2' }]);
+  assert.deepEqual(parsed[0].actors[0].person, { ref: 'E1' });
+  assert.deepEqual(parsed[2].classification.target.counterpart, { ref: 'E1' });
+  const normalized = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  assert.equal(normalized[0].subjectKey, 'lin');
+  assert.equal(normalized[1].subjectEntityRef, 'E1');
+  for (const subject of ['P99', 'Mina', { ref: 'P99', name: 'Lin' }, { ref: 'P2', name: 'Lin', scope: 'shared' }]) {
+    assert.throws(() => validateMemoryTaskOutput(request, { entities, memories: [{ ...base, subject }] }));
+  }
+  const named = [{ ...entities[0], name: "Lin's friend" }];
+  assert.throws(() => normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built), /quoted anchor must match/u);
+  named[0].aliases = ['Mina'];
+  assert.equal(normalizeGeneratedLongTermExtraction({ entities: named, memories: [base] }, built).memories.length, 1);
+});
+
+test('inspection shares decoded declarations and preserves partial recovery diagnostics', () => {
+  const context = { promptLanguage: 'en' };
+  const entity = { ref: 'E1', kind: 'place', name: 'Paris', aliases: [] };
+  const invalidEntity = { ...entity, ref: 'E2', aliases: 'not an array' };
+  const entities = [entity, invalidEntity];
+  const memories = [{ classification: { category: 'event' }, title: 'Visit', content: 'I visited Paris.',
+    subject: { name: 'Lin' }, entityRefs: ['E1'], evidenceMode: 'explicit', temporalState: 'completed',
+    confidence: 1, importance: 0.5, sourceRefs: ['M0001'] }];
+  memories.push({ ...memories[0], entityRefs: ['E2'] });
+  const wire = { entities: entities.map(item => ({ ...item, evidence: null, extra: true })), memories };
+  const decoded = inspectDecodedLongTermExtraction(decodeLongTermExtractionOutput(wire, context), context);
+  const generated = inspectGeneratedLongTermExtraction(wire, context);
+  const partial = inspectGeneratedLongTermExtraction(JSON.stringify(wire).slice(0, -2) + ',{"title":', context);
+  for (const inspected of [decoded, generated, partial]) {
+    assert.deepEqual(inspected.entities, entities);
+    assert.equal(inspected.originalCount, 2);
+    assert.equal(inspected.output.memories.length, 1);
+    assert.deepEqual(inspected.failures.map(({ index }) => index), [1]);
+    assert.match(inspected.validationError.message, /entities\[1\]/u);
+  }
+  assert.equal(partial.rawRemainder, '{"title":');
+  const rawPassedAsDecoded = inspectDecodedLongTermExtraction(wire, context);
+  assert.equal(rawPassedAsDecoded.output.memories.length, 0);
+  assert.deepEqual(rawPassedAsDecoded.failures.map(({ index }) => index), [0, 1]);
+});
+
 test('extraction preserves the explicitly named kinship counterpart', () => {
   const identity = { companionId: 'helper', primaryUserId: 'speaker' };
   const { request, built } = buildLongTermExtractionRequest({ identity, systemPrompt: loadLongTermExtractionSystemPrompt(),
@@ -657,6 +1092,76 @@ test('each semantic category retains its domain kind without a second classifica
   }
 });
 
+const shadowSource = { id: 'adoption', role: 'user', speaker: 'Lin', timestamp: '2026-10-12T11:00:00Z',
+  text: 'I adopted a puppy. Her name is Shadow!' };
+const shadowDeclaration = { ref: 'E1', kind: 'animal', name: 'Shadow', aliases: [],
+  evidence: { sourceRef: 'M0001.2', quote: 'Her name is Shadow!' } };
+const shadowMemory = { classification: { category: 'event' }, subject: { name: 'Lin' }, actors: [],
+  title: 'Adopted Shadow', content: 'Lin adopted a puppy named Shadow.', entityRefs: ['E1'],
+  reality: 'real', evidenceMode: 'explicit', temporalState: 'historical', time: null,
+  confidence: 1, importance: 0.6, evidence: ['M0001.1', 'M0001.2'] };
+
+test('entity evidence in a numbered fragment resolves to the original message in the archive', t => {
+  const database = openMemoryDatabase(':memory:');
+  t.after(() => database.close());
+  const repository = new MemoryRepository(database);
+  const identity = { companionId: 'owner', primaryUserId: 'lin', primaryUserName: 'Lin' };
+  const built = buildLongTermExtractionInput({ identity, repository, messages: [shadowSource] });
+  const { output } = inspectGeneratedLongTermExtraction({ entities: [shadowDeclaration], memories: [shadowMemory] }, built);
+  assert.equal(output.memories.length, 1);
+  const [memory] = output.memories;
+  assert.deepEqual(memory.sourceRefs, ['M0001']);
+  assert.equal(memory.entityMentions[0].evidence.sourceRef, 'M0001');
+  const archived = archiveLongTermEvidence({ repository, agentId: 'owner', identity,
+    messages: built.messages, generatedMemories: output.memories, batchId: 'adoption' });
+  const [{ memoryId, status }] = archived.candidateResults;
+  assert.equal(status, 'created');
+  assert.equal(repository.listMemorySources(memoryId)[0].content, shadowSource.text);
+  assert.ok(repository.listMemoryEntities(memoryId).some(entity => entity.kind === 'animal' && entity.canonical_name === 'Shadow'));
+});
+
+test('entity evidence corrects only a unique verbatim quote within the cited parent message', () => {
+  const built = buildLongTermExtractionInput({ messages: [shadowSource,
+    { ...shadowSource, id: 'repeated', text: 'Shadow! Shadow! The puppy is napping.' },
+    { ...shadowSource, id: 'other', text: 'The puppy went outside.' }] });
+  const { entityRefs, ...independent } = shadowMemory;
+  const otherMemory = { ...independent, title: 'Adopted a puppy', content: 'Lin adopted a puppy.', evidence: ['M0001.1'] };
+  const supported = { ...shadowDeclaration, evidence: { sourceRef: 'M0001', quote: shadowDeclaration.evidence.quote } };
+  assert.equal(parseGeneratedLongTermExtraction({ entities: [supported], memories: [shadowMemory] }, built).memories.length, 1);
+  for (const sourceRef of ['M0001.1', 'M0001.3']) {
+    const quote = shadowDeclaration.evidence.quote;
+    const entities = [{ ...shadowDeclaration, evidence: { sourceRef, quote } }];
+    const [memory] = normalizeGeneratedLongTermExtraction({ entities, memories: [shadowMemory] }, built).memories;
+    const start = shadowSource.text.indexOf(quote);
+    assert.deepEqual(memory.entityMentions[0].evidence,
+      { sourceRef: 'M0001', fragmentRef: 'M0001.2', quote, start_utf16: start, end_utf16: start + quote.length });
+  }
+  for (const [sourceRef, quote] of [
+    ['M0002.3', 'Shadow'],
+    ['M0003.1', shadowDeclaration.evidence.quote],
+    ['M0004.2', shadowDeclaration.evidence.quote],
+    ['M0001', 'Her name is Luna!'],
+  ]) {
+    const entities = [{ ...shadowDeclaration, evidence: { sourceRef, quote } }];
+    assert.throws(() => parseGeneratedLongTermExtraction({ entities, memories: [shadowMemory] }, built));
+    const { output, failures } = inspectGeneratedLongTermExtraction({ entities, memories: [shadowMemory, otherMemory] }, built);
+    assert.deepEqual(failures.map(failure => failure.index), [0]);
+    assert.deepEqual(output.memories.map(memory => memory.content), [otherMemory.content]);
+  }
+});
+
+test('a person cited in a fragment keeps the occurrence selected within the message', () => {
+  const text = 'Mira called first. Mira called again.';
+  const built = buildLongTermExtractionInput({ messages: [{ ...shadowSource, id: 'calls', text }] });
+  const entities = [{ ref: 'E1', kind: 'person', name: 'Mira', aliases: [], evidence: { sourceRef: 'M0001.2', quote: 'Mira' } }];
+  const memories = [{ ...shadowMemory, subject: { ref: 'E1' }, title: 'Second call', content: 'Mira called again.', evidence: ['M0001.2'] }];
+  const [memory] = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  const { sourceRef, quote, start_utf16: start, end_utf16: end } = memory.entityMentions[0].evidence;
+  assert.equal(sourceRef, 'M0001');
+  assert.equal(start, text.lastIndexOf('Mira'));
+  assert.equal(text.slice(start, end), quote);
+});
+
 
 test('separate archive connections preserve distinct homonyms in the same batch', () => {
   const directory = createTestDirectory(path.join(os.tmpdir(), 'entity-archive-lock-'));
@@ -687,4 +1192,144 @@ test('separate archive connections preserve distinct homonyms in the same batch'
   assert.notEqual(texas.id, france.id, 'Distinct places with the same name keep their own identities.');
   assert.equal(repositoryA.getIngestionDecisionByBatchCandidate('a', 'shared-batch', 0).candidate.entityBindings.E1, france.id);
   assert.equal(repositoryA.getIngestionDecisionByBatchCandidate('a', 'shared-batch', 1).candidate.entityBindings.E2, texas.id);
+});
+
+test('first extraction omits relationship judgment and roleCode from the model contract while keeping prompt wording clear', () => {
+  for (const [language, text] of [['zh', '测试对话。'], ['en', 'Hello there.']]) {
+    const { request } = buildLongTermExtractionRequest({
+      messages: [{ id: '1', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T08:00:00Z', text }],
+    });
+    const relationshipBranch = request.modelSchema.properties.memories.items.properties.classification.anyOf
+      .find(branch => branch.properties.category.enum.includes('relationship'));
+    assert.deepEqual(Object.keys(relationshipBranch.properties.target.properties).sort(), ['counterpart', 'dimension']);
+    assert.deepEqual(relationshipBranch.properties.target.required.sort(), ['counterpart', 'dimension']);
+    assert.doesNotMatch(request.systemPrompt, /same_person|matchRef|counterpart_name/u);
+    if (language === 'en') {
+      assert.doesNotMatch(request.systemPrompt, /\bholder\b/u);
+      assert.match(request.systemPrompt, /\[subject, relation, counterpart\]/u);
+    } else {
+      assert.doesNotMatch(request.systemPrompt, /持有人/u);
+      assert.match(request.systemPrompt, /\[主体, 关系, 对端\]/u);
+    }
+  }
+});
+
+test('person anchor allows possessive and relational forms of address while rejecting mismatched names', () => {
+  const identity = { companionId: 'host', companionName: 'Suzu', primaryUserId: 'jolene', primaryUserName: 'Jolene' };
+  const built = buildLongTermExtractionInput({ identity, messages: [
+    { id: 'm1', role: 'user', speaker: 'Jolene', timestamp: '2026-08-04T09:00:00Z', text: 'I went hiking with my partner and called my dad.' },
+    { id: 'm2', role: 'user', speaker: 'Jolene', timestamp: '2026-08-04T09:05:00Z', text: 'My husband cooked dinner.' },
+  ] });
+  const entities = [
+    { ref: 'E1', kind: 'person', name: "Jolene's partner", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my partner' } },
+    { ref: 'E2', kind: 'person', name: "Jolene's dad", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my dad' } },
+    { ref: 'E3', kind: 'person', name: "Jolene's husband", aliases: [], evidence: { sourceRef: 'M0002', quote: 'My husband' } },
+  ];
+  const memories = [
+    { classification: { category: 'event' }, title: 'Hiking', content: "⟦P2⟧ went hiking with Jolene's partner.",
+      subject: { ref: 'P2' }, actors: [{ role: 'participant', person: { ref: 'E1' } }], entityRefs: ['E1'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] },
+    { classification: { category: 'relationship', target: { counterpart: { ref: 'E2' }, dimension: 'role' } },
+      title: 'Dad', content: "Jolene's dad is ⟦P2⟧'s father.", subject: { ref: 'P2' }, actors: [], entityRefs: ['E2'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'current', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] },
+    { classification: { category: 'event' }, title: 'Dinner', content: "Jolene's husband cooked dinner.",
+      subject: { ref: 'E3' }, actors: [], entityRefs: ['E3'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0002'] },
+  ];
+  const normalized = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].entityMentions[0].evidence.quote, 'my partner');
+  assert.ok(normalized[0].personSpans.content.some(span => span.entity_id === normalized[0].entityMentions[0].entityId));
+  assert.equal(normalized[1].entityMentions[0].evidence.quote, 'my dad');
+  assert.equal(normalized[2].entityMentions[0].evidence.quote, 'My husband');
+
+  const zhBuilt = buildLongTermExtractionInput({ identity: { companionId: 'host', companionName: '小铃', primaryUserId: 'xia', primaryUserName: '小夏' },
+    messages: [{ id: 'z1', role: 'user', speaker: '小夏', timestamp: '2026-08-04T09:00:00Z', text: '我妈今天来家里做饭了。' }] });
+  const zhMemories = normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E1', kind: 'person', name: '小夏的妈', aliases: [], evidence: { sourceRef: 'M0001', quote: '我妈' } }],
+    memories: [{ classification: { category: 'event' }, title: '做饭', content: '小夏的妈来家里做饭了。',
+      subject: { ref: 'E1' }, actors: [], entityRefs: ['E1'], reality: 'real', evidenceMode: 'explicit',
+      temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] }],
+  }, zhBuilt).memories;
+  assert.equal(zhMemories.length, 1);
+
+  assert.throws(() => normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E2', kind: 'person', name: "Jolene's mom", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my dad' } }],
+    memories: [memories[1]],
+  }, built), /quoted anchor must match/u);
+});
+
+test('person anchor aligns kinship synonyms and word-bounded phrase quotes while rejecting mismatches', () => {
+  const identity = { companionId: 'host', companionName: 'Jolene', primaryUserId: 'deborah', primaryUserName: 'Deborah' };
+  const built = buildLongTermExtractionInput({ identity, messages: [
+    { id: 'm1', role: 'user', speaker: 'Deborah', timestamp: '2026-08-04T09:00:00Z', text: 'I lost my dad two days ago, and I still miss my mom every day.' },
+    { id: 'm2', role: 'assistant', speaker: 'Jolene', timestamp: '2026-08-04T09:05:00Z', text: 'me and my partner played Detroit last week with our friend Mina.' },
+  ] });
+  const entities = [
+    { ref: 'E1', kind: 'person', name: "Deborah's father", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my dad' } },
+    { ref: 'E2', kind: 'person', name: "Deborah's mother", aliases: [], evidence: { sourceRef: 'M0001', quote: 'my mom' } },
+    { ref: 'E3', kind: 'person', name: "Jolene's partner", aliases: [], evidence: { sourceRef: 'M0002', quote: 'me and my partner' } },
+  ];
+  const memories = [
+    { classification: { category: 'event' }, title: "Deborah's father passed away", content: "Deborah's father passed away two days earlier.",
+      subject: { ref: 'E1' }, actors: [{ role: 'experiencer', person: { ref: 'P2' } }], entityRefs: ['E1'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 1, importance: 0.9, evidence: ['M0001'] },
+    { classification: { category: 'identity', target: { identityField: 'other', fieldCardinality: 'single' } },
+      title: "Deborah's mother", content: "Deborah's mother is missed by ⟦P2⟧.", subject: { ref: 'E2' }, actors: [], entityRefs: ['E2'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'current', time: null, confidence: 0.9, importance: 0.7, evidence: ['M0001'] },
+    { classification: { category: 'event' }, title: 'Gaming', content: "⟦P1⟧ played Detroit with Jolene's partner.",
+      subject: { ref: 'P1' }, actors: [{ role: 'participant', person: { ref: 'E3' } }], entityRefs: ['E3'],
+      reality: 'real', evidenceMode: 'explicit', temporalState: 'completed', time: null, confidence: 0.9, importance: 0.6, evidence: ['M0002'] },
+  ];
+  const normalized = normalizeGeneratedLongTermExtraction({ entities, memories }, built).memories;
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].entityMentions[0].evidence.quote, 'my dad');
+  assert.equal(normalized[1].entityMentions[0].evidence.quote, 'my mom');
+  assert.equal(normalized[2].entityMentions[0].evidence.quote, 'me and my partner');
+  assert.ok(normalized[0].personSpans.content.some(span => span.entity_id === normalized[0].entityMentions[0].entityId));
+  assert.ok(normalized[2].personSpans.content.some(span => span.entity_id === normalized[2].entityMentions[0].entityId));
+
+  const zhBuilt = buildLongTermExtractionInput({ identity: { companionId: 'host', companionName: '小铃', primaryUserId: 'xia', primaryUserName: '小夏' },
+    messages: [{ id: 'z1', role: 'user', speaker: '小夏', timestamp: '2026-08-04T09:00:00Z', text: '我和我爸去看了我继爸。' }] });
+  const zhMemories = normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E1', kind: 'person', name: '小夏的父亲', aliases: [], evidence: { sourceRef: 'M0001', quote: '我和我爸' } }],
+    memories: [{ classification: { category: 'event' }, title: '出门', content: '小夏的父亲和⟦P2⟧一起出门。',
+      subject: { ref: 'E1' }, actors: [], entityRefs: ['E1'], reality: 'real', evidenceMode: 'explicit',
+      temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] }],
+  }, zhBuilt).memories;
+  assert.equal(zhMemories.length, 1);
+
+  for (const [name, sourceRef, quote] of [
+    ["Deborah's mother", 'M0001', 'my dad'],
+    ["Deborah's father", 'M0001', 'my mom'],
+    ['Mina', 'M0002', 'friend'],
+    ["Jolene's art", 'M0002', 'me and my partner'],
+  ]) {
+    assert.throws(() => normalizeGeneratedLongTermExtraction({
+      entities: [{ ref: 'E1', kind: 'person', name, aliases: [], evidence: { sourceRef, quote } }],
+      memories: [{ ...memories[0], evidence: [sourceRef] }],
+    }, built), /quoted anchor must match/u);
+  }
+  assert.throws(() => normalizeGeneratedLongTermExtraction({
+    entities: [{ ref: 'E1', kind: 'person', name: '小夏的父亲', aliases: [], evidence: { sourceRef: 'M0001', quote: '我继爸' } }],
+    memories: [{ classification: { category: 'event' }, title: '探望', content: '小夏的父亲。',
+      subject: { ref: 'E1' }, actors: [], entityRefs: ['E1'], reality: 'real', evidenceMode: 'explicit',
+      temporalState: 'completed', time: null, confidence: 1, importance: 0.7, evidence: ['M0001'] }],
+  }, zhBuilt), /原话锚点应对应姓名或称谓/u);
+});
+
+test('extraction decoder normalizes temporalState ongoing to in_progress', () => {
+  const built = buildLongTermExtractionInput({
+    messages: [{ id: 'm1', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'I am working on my thesis.' }],
+  });
+  const memories = [
+    { classification: { category: 'event' }, title: 'Thesis work', content: 'Lin is working on their thesis.',
+      subject: { ref: 'P2' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'ongoing',
+      time: null, confidence: 0.9, importance: 0.7, evidence: ['M0001'] },
+    { classification: { category: 'plan' }, title: 'Thesis plan', content: 'Lin plans to finish the thesis.',
+      subject: { ref: 'P2' }, actors: [], reality: 'real', evidenceMode: 'explicit', temporalState: 'ongoing',
+      time: null, confidence: 0.9, importance: 0.7, evidence: ['M0001'] },
+  ];
+  const parsed = parseGeneratedLongTermExtraction({ memories }, built).memories;
+  assert.deepEqual(parsed.map(item => [item.temporalState, item.revisionAction]), [['in_progress', 'add'], ['in_progress', null]]);
 });

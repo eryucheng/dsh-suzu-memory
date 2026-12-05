@@ -39,7 +39,7 @@ test('a memory storage failure warns while DSH still creates and chats in the se
 
 test('the installed DSH services run conversation, maintenance, recall, and plugin unload', async t => {
   const text = '我预订了下周三到周五的灯塔博物馆研修，三天都参加。';
-  const rangeArgs = { unit: 'week', offset: 1, weekday: 3, through: { unit: 'week', offset: 1, weekday: 5 } };
+  const rangeArgs = { offset: '1week', weekday: 3, through: { offset: '1week', weekday: 5 } };
   let searchArgs;
   const { ctx, adapter } = await host(t, options => {
     if (options.system?.includes('JSON Schema')) {
@@ -83,12 +83,13 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
   const prior = adapter.calls.filter(call => !call.system?.includes('JSON Schema')).at(-1);
   assert.ok(!prior.system?.includes('Suzu Memory'));
   assert.deepEqual(prior.tools.map(tool => tool.name), ['suzu_memory_search']);
-  assert.equal(prior.tools[0].parameters.properties.time.properties.through.properties.weekday.maximum, 7);
+  assert.deepEqual(Object.keys(prior.tools[0].parameters.properties).sort(),
+    ['anchors', 'date', 'limit', 'offset', 'order', 'personRefs', 'query', 'topic']);
   const date = dateKeyInTimeZone(inputs.items.find(item => item.actor_role === 'user').occurred_at, memory.defaults.retrieval.timeZone);
-  const expected = resolveCalendarArguments(date, rangeArgs);
+  const expected = resolveCalendarArguments(date, rangeArgs, { compact: true });
   const events = memory.listMemories({ kinds: ['event'] }).items;
   assert.deepEqual(events.find(item => item.content === text)?.metadata.eventTimeRange, { ...expected, spansRange: true });
-  searchArgs = { query: '那几天有什么安排', time: { date: expected.startDate, through: { date: expected.endDate }, topic: '' } };
+  searchArgs = { query: '那几天有什么安排', date: `${expected.startDate}..${expected.endDate}`, topic: '' };
   agent.followup(createUserMessage({ content: [{ type: 'text', text: '我之前去了哪里？' }], source: { kind: 'user' } }));
   await agent.whenIdle();
   const logs = agent.session.snapshotEvents();
@@ -99,8 +100,9 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
   assert.ok(!JSON.stringify(subsequent.messages).includes('consoleUrl'));
   assert.ok(!JSON.stringify(subsequent.messages).includes('suzu-memory-maintain'));
   const invalidTime = await ctx.tools.execute({ callId: ToolCallId('invalid-time'), name: 'suzu_memory_search',
-    arguments: { query: '灯塔博物馆', time: '昨天' }, agent, signal: new AbortController().signal });
-  assert.equal(invalidTime.isError, false);
+    arguments: { query: '灯塔博物馆', date: '昨天' }, agent, signal: new AbortController().signal });
+  assert.equal(invalidTime.isError, true);
+  assert.match(invalidTime.error.message, /日期/);
   await handle.dispose();
   await fiber.dispose();
   const missing = await ctx.tools.execute({ callId: ToolCallId('after-dispose'), name: 'suzu_memory_search', arguments: { query: 'museum' }, signal: new AbortController().signal });
@@ -129,7 +131,8 @@ test('normal DSH short conversations make no analysis calls until explicit maint
 });
 
 test('successive memory tools use live embedding settings without replacing their recall session', async t => {
-  const { ctx } = await host(t);
+  const { ctx } = await host(t, options => options.system?.includes('JSON Schema')
+    ? textChunks(JSON.stringify({ memories: [eventCandidate()] })) : textChunks('好的。'));
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(AgentLoop, { agents: [] });
@@ -146,6 +149,18 @@ test('successive memory tools use live embedding settings without replacing thei
     agentOptions: { provider: 'test', model: 'deepseek-test' } });
   t.after(async () => { await handle.dispose(); await fiber.dispose(); });
   await enableConversation(ctx, handle.agent);
+  handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: '今天去了灯塔博物馆。' }], source: { kind: 'user' } }));
+  await handle.agent.whenIdle();
+  const maintain = await ctx.commands.execute(handle.agent, '/suzu-memory-maintain', [], new AbortController().signal);
+  assert.equal(maintain.result.kind, 'success', JSON.stringify(maintain));
+  const memory = createMemoryService({ dataRoot: settings.dataRoot, agentId: sessionMemoryId(handle.agent.id) });
+  t.after(() => memory.close());
+  const stored = memory.listMemories({ kinds: ['event'] }).items[0];
+  assert.ok(stored);
+  memory.withRepository(repository => {
+    repository.upsertEmbedding({ memoryId: stored.id, model: 'fixture-b', vector: [1, 0, 0], sourceMemoryIds: [stored.id] });
+  });
+  requests.length = 0;
   let sequence = 0;
   const search = async () => {
     const result = await ctx.tools.execute({ callId: ToolCallId(`live-query-${++sequence}`), name: 'suzu_memory_search',

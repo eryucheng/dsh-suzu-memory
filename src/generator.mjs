@@ -1,4 +1,5 @@
 import { BlockAssembler } from '@deepseek-ai/dsh-llm';
+import { markDecodedModelOutput } from '@suzu-memory/core';
 import { assertMemoryTaskRequest } from '@suzu-memory/service';
 
 /** Bridges Memory's structured tasks to the host's registered model route. */
@@ -13,7 +14,9 @@ export function createDshGenerator({ llm, resolveRoute, signal, getSignal, timeo
     const combinedSignal = AbortSignal.any([signal, request.signal, getSignal?.(), AbortSignal.timeout(timeoutMs)].filter(Boolean));
     combinedSignal.throwIfAborted();
     const route = resolveRoute();
-    const prepared = await llm.prepareCall({ ...route, maxTokens }, combinedSignal);
+    const requestMaxTokens = Number.isInteger(request.maxOutputTokens) && request.maxOutputTokens > 0
+      ? Math.min(request.maxOutputTokens, maxTokens) : maxTokens;
+    const prepared = await llm.prepareCall({ ...route, maxTokens: requestMaxTokens }, combinedSignal);
     const options = {
       ...prepared.config,
       signal: combinedSignal,
@@ -55,7 +58,7 @@ export function createDshGenerator({ llm, resolveRoute, signal, getSignal, timeo
         const truncated = finished && assembler.finish.kind === 'max-tokens';
         throw Object.assign(new Error(`记忆分析未正常完成：${assembler.finish.kind}。`), {
           code: truncated ? 'MAX_TOKENS' : 'MEMORY_GENERATION_FAILED', cause: assembler.finish,
-          ...(truncated ? { diagnostics: { kind: 'output-limit', finishReason: 'max-tokens', maxOutputTokens: maxTokens } } : {}),
+          ...(truncated ? { diagnostics: { kind: 'output-limit', finishReason: 'max-tokens', maxOutputTokens: requestMaxTokens } } : {}),
         });
       }
       const text = assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim()
@@ -68,15 +71,34 @@ export function createDshGenerator({ llm, resolveRoute, signal, getSignal, timeo
         throw error;
       }
       // The owning Memory task validates candidates and retains valid siblings.
-      return { output: typeof request.decodeOutput === 'function' ? request.decodeOutput(output) : output, ...responseInfo() };
+      const receipt = {
+        output: typeof request.decodeOutput === 'function' ? request.decodeOutput(output) : output,
+        ...responseInfo(),
+      };
+      return typeof request.decodeOutput === 'function' ? markDecodedModelOutput(request, receipt) : receipt;
     } catch (error) {
       Object.assign(error, responseInfo());
       throw error;
     }
   };
-  generate.supportsCombinedStateAnalysis = true;
   generate.supportsCombinedConsolidation = true;
   generate.supportsPlannedOrganization = true;
   generate.measureRequest = request => JSON.stringify(modelMessages(request)).length;
+  const tokenCaches = new WeakMap();
+  generate.measureInputTokens = (request, count, { cacheStableText = false } = {}) => {
+    const payload = modelMessages(request);
+    let cache = tokenCaches.get(count);
+    if (cacheStableText && !cache) tokenCaches.set(count, cache = new Map());
+    const stableCount = cacheStableText ? text => {
+      if (cache.has(text)) return cache.get(text);
+      const tokens = count(text);
+      if (cache.size >= 64) cache.delete(cache.keys().next().value);
+      cache.set(text, tokens);
+      return tokens;
+    } : count;
+    return stableCount(payload.system) + payload.messages.reduce((total, { role, content }) => total + stableCount(role)
+      + content.reduce((sum, part) => sum + count(part.text), 0), 0);
+  };
+  generate.outputTokenLimit = maxTokens;
   return generate;
 }

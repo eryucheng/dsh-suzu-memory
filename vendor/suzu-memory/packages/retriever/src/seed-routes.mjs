@@ -1,6 +1,7 @@
 import { lexicalCoverage, lexicalScore, prepareLexicalQuery } from "./query.mjs";
 import { utteranceStatements } from './query-text.mjs';
 import { buildMemorySearchDocument, isProvisionalMemory, memoryIdentitySearchLabels } from '@suzu-memory/core';
+import { naturalDecayAdjustment } from "./natural-decay.mjs";
 
 function clean(value) {
   return String(value ?? "").trim();
@@ -133,15 +134,16 @@ function priorContribution(node) {
 
 // Share base lexical scores only within one query and node snapshot. Route
 // admission, priors and adjustments are still calculated by each caller.
-export function createSeedLexicalScorer(preparedQuery, { includeQuestions = false, conceptLabels = new Map() } = {}) {
+export function createSeedLexicalScorer(preparedQuery, { includeQuestions = false, conceptLabels = new Map(), participantText } = {}) {
   const scores = new WeakMap();
   const exactShortTopics = new Set(preparedQuery.exactShortTopics);
   const prepare = node => {
     let entry = scores.get(node);
     if (!entry) {
-      const content = node.content;
+      const text = participantText?.get(node.id);
+      const content = text?.content ?? node.content;
       const statements = node.kind === 'utterance' ? utteranceStatements(content) : null;
-      const document = buildMemorySearchDocument(node, {
+      const document = buildMemorySearchDocument(text ? { ...node, ...text } : node, {
         content: statements && !includeQuestions ? statements.text : content, conceptLabels: conceptLabels.get(node.id),
       });
       const lexical = lexicalScore(preparedQuery, [node.event_date, document.title, document.content].filter(Boolean).join('\n'));
@@ -183,8 +185,8 @@ export function buildOrdinarySeedCandidates({
   includeWeakLexical = false,
   accessibilityAdjustments = new Map(),
   recallReactivationAdjustments = new Map(),
-  naturalDecayAdjustments = new Map(),
-  naturalDecayBypassMemoryIds = new Set(),
+  naturalDecayPolicy,
+  now,
   naturalDecaySpecificityByMemory = new Map(),
   affectiveAdjustments = new Map(),
   preparedQuery = prepareLexicalQuery(query),
@@ -233,20 +235,14 @@ export function buildOrdinarySeedCandidates({
       : textWithVector || personWithSupport || speakerWithTopic ? 'corroborated' : 'convergence-only';
     if (admission === 'convergence-only' && !(includeWeakLexical && lexical.overlap)) continue;
     const prior = priorContribution(node);
-    const baseScore = routeMatches.reduce((sum, route) => sum + route.contribution, 0) + prior;
+    const relevance = routeMatches.reduce((sum, route) => sum + route.contribution, 0);
+    const baseScore = relevance + prior;
     const accessibility = accessibilityAdjustments.get(node.id) || null;
     const accessibilityAdjustment = Number(accessibility?.scoreAdjustment || 0);
-    const storedNaturalDecay = naturalDecayAdjustments.get(node.id) || null;
-    const naturalDecay = storedNaturalDecay && naturalDecayBypassMemoryIds.has(node.id)
-      ? Object.freeze({
-          ...storedNaturalDecay,
-          bypassed: true,
-          bypassReason: "high-specificity-match",
-          specificity: naturalDecaySpecificityByMemory.get(node.id),
-          scoreAdjustment: 0,
-        })
-      : storedNaturalDecay;
-    const naturalDecayAdjustment = Number(naturalDecay?.scoreAdjustment || 0);
+    const naturalDecay = naturalDecayAdjustment(
+      node, now, naturalDecayPolicy, relevance, naturalDecaySpecificityByMemory.get(node.id),
+    );
+    const naturalDecayScore = naturalDecay?.scoreAdjustment ?? 0;
     const recallReactivation = recallReactivationAdjustments.get(node.id) || null;
     const recallReactivationAdjustment = Number(recallReactivation?.scoreAdjustment || 0);
     const affectiveBias = affectiveAdjustments.get(node.id) || null;
@@ -256,7 +252,7 @@ export function buildOrdinarySeedCandidates({
       baseScore
         + accessibilityAdjustment
         + recallReactivationAdjustment
-        + naturalDecayAdjustment
+        + naturalDecayScore
         + affectiveAdjustment,
     );
     values.push({
@@ -278,7 +274,7 @@ export function buildOrdinarySeedCandidates({
         ["prior", prior],
         ["accessibility", accessibilityAdjustment],
         ["recall-reactivation", recallReactivationAdjustment],
-        ["natural-decay", naturalDecayAdjustment],
+        ["natural-decay", naturalDecayScore],
         ["affective", affectiveAdjustment],
       ]),
     });
@@ -295,6 +291,7 @@ export function seedRoutingAudit({
   executedRoutes = [],
   candidates = [],
   convergenceCandidates = [],
+  fullCandidateAudit = false,
   primaryMemoryId = "",
   routeStatus = {},
   bm25Routing = {},
@@ -303,7 +300,7 @@ export function seedRoutingAudit({
   const convergenceOnly = convergenceCandidates.filter(
     (candidate) => !directIds.has(candidate.node.id),
   );
-  const auditedConvergence = convergenceOnly.slice(0, 10);
+  const auditedConvergence = fullCandidateAudit ? convergenceOnly : convergenceOnly.slice(0, 10);
   const all = new Map();
   for (const candidate of [...candidates, ...auditedConvergence]) {
     if (all.has(candidate.node.id)) continue;
@@ -314,6 +311,14 @@ export function seedRoutingAudit({
         ? candidate.admission || "independent"
         : "convergence-only",
       fusedScore: Number(candidate.score),
+      ...(fullCandidateAudit ? {
+        queryRoute: candidate.queryRoute || null,
+        vectorSimilarity: Number.isFinite(candidate.similarity) ? candidate.similarity : null,
+        bm25Score: candidate.bm25?.normalizedScore || 0,
+        entityScore: candidate.entityScore || 0,
+        temporalRanking: candidate.temporalRanking || null,
+        routeContributions: candidate.routeContributions || {},
+      } : {}),
       routes: (candidate.routeMatches || []).map((route) => ({
         route: route.route,
         strength: route.strength,

@@ -6,6 +6,7 @@ import { prepareRelationGeneration } from '../src/relation-service.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '@suzu-memory/providers';
 import { readUsageEvents } from '@suzu-memory/usage-ledger';
 import { createTestDirectory } from '../../../test/support/suite-resources.mjs';
+import { modelOutputContract } from '../../../test/support/model-output-fields.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '@suzu-memory/service';
@@ -269,7 +270,10 @@ test('native consolidation shares full evidence and restores references without 
       rationale: 'The new visit belongs to the same ongoing topic.' }] }, relations: { proposals: [{ relation: 'causes',
       fromMemoryId: old.id, toMemoryId: incoming.id, scope: '', evidenceSourceIds: [historicalSources[0].id], confidence: 0.95,
       rationale: 'The original statement explicitly links the closure to cancellation.' }] } };
-    output.structure.proposals.push({ ...output.structure.proposals[0], memberIds: ['not-in-the-supplied-memories'] });
+    output.structure.proposals.push(
+      { ...output.structure.proposals[0], memberIds: ['not-in-the-supplied-memories'] },
+      { ...output.structure.proposals[0], memberIds: [old.id] },
+    );
     output.relations.proposals.push({ ...output.relations.proposals[0], fromMemoryId: 'not-in-the-supplied-memories' });
     output.relations.proposals.push(null, { ...output.relations.proposals[0], fromMemoryId: incoming.id });
     const { proposals } = output.structure;
@@ -277,21 +281,12 @@ test('native consolidation shares full evidence and restores references without 
       content: 'The venue closure caused Lin to cancel the museum visit.', firstMemberId: incoming.id, secondMemberId: old.id, additionalMemberIds: [],
       subjectRole: 'user', subjectKey: 'r1', actorRoles: [], confidence: 0.9, rationale: 'The closure and cancellation describe the same visit.' }],
       attachments: proposals.map(({ operation, rationale, ...item }) => item) };
-    const schema = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties;
-    const creations = schema.structure.properties.creations.items.properties;
-    assert.deepEqual(creations.firstMemberId?.enum, [incoming.id], 'Creation must offer only the selected incoming members.');
-    assert.deepEqual(creations.secondMemberId.enum, [old.id]);
-    assert.ok(schema.structure.properties.creations.items.required.includes('firstMemberId'));
-    assert.ok(schema.structure.properties.creations.items.required.includes('secondMemberId'));
-    const targets = schema.structure.properties.attachments.items.anyOf;
-    assert.equal(targets.length, 1); assert.deepEqual(targets[0].properties.targetMemoryId.enum, [container.id]);
-    assert.deepEqual(targets[0].properties.memberIds.items.enum, [incoming.id], 'Existing members must not be offered as additions.');
-    assert.equal(targets[0].properties.decisions, undefined);
-    assert.ok(!JSON.stringify(JSON.parse(wire.messages[0].content.split('\n').at(-1))).includes('"skip"'));
-    const causal = schema.relations.properties.proposals.items.properties;
-    assert.deepEqual(new Set(Object.keys(causal)), new Set(['relation', 'fromMemoryId', 'toMemoryId', 'evidenceSourceIds', 'confidence', 'rationale', 'scope']));
-    assert.deepEqual(causal.fromMemoryId.enum, [incoming.id, old.id]);
-    assert.deepEqual(causal.toMemoryId.enum, [incoming.id, old.id]);
+    const contract = modelOutputContract(wire);
+    for (const id of [incoming.id, old.id, container.id]) assert.ok(!contract.includes(JSON.stringify(id)));
+    assert.deepEqual(input.selectionScope.creations,
+      { firstMemberId: [incoming.id], secondMemberId: [old.id], additionalMemberIds: [old.id, incoming.id] });
+    assert.deepEqual(input.selectionScope.attachments.targets, [{ targetMemoryId: container.id, memberIds: [incoming.id] }]);
+    assert.doesNotMatch(contract, /\bdecisions\??: |"skip"/u);
     assert.deepEqual(input.selectionScope.relations,
       { currentMemoryIds: [incoming.id], historicalMemoryIds: [old.id], includeCurrentPairs: false });
     return Response.json({ model: wire.model, choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }],
@@ -299,7 +294,7 @@ test('native consolidation shares full evidence and restores references without 
   } });
   const result = await runMemoryConsolidation({ repository, agentId, runId: plan.id, structureGenerator: generator, relationGenerator: generator });
   assert.equal(result.status, 'completed', result.error); assert.equal(calls, 1);
-  assert.equal(result.structure.proposed.length, 2); assert.equal(result.structure.rejected.length, 1);
+  assert.equal(result.structure.proposed.length, 2); assert.equal(result.structure.rejected.length, 2);
   assert.deepEqual(new Set(result.structure.proposed.find(proposal => proposal.operation === 'create').memberIds), new Set(['old', 'new']));
   assert.equal(result.relations.proposed.length, 1); assert.equal(result.relations.rejected.length, 3);
   assert.deepEqual(repository.listTopicMembers({ agentId, topicId: topic.id }).map(memory => memory.id).sort(), ['new', 'old', 'outside-1', 'outside-2']);
@@ -644,8 +639,7 @@ test('retrospective attachments join old evidence to a topic already containing 
       calls++; const wire = JSON.parse(init.body), material = JSON.parse(wire.messages[1].content);
       const older = material.historicalMaterial.memories.find(item => item.eventDate === '2026-10-20'), target = material.candidateContainers[0];
       assert.ok(target.memberIds.includes(material.memories[0].id));
-      const [attachment] = JSON.parse(wire.messages[0].content.split('\n').at(-1)).properties.structure.properties.attachments.items.anyOf;
-      assert.deepEqual(attachment.properties.memberIds.items.enum, [older.id]);
+      assert.deepEqual(material.selectionScope.attachments.targets, [{ targetMemoryId: target.id, memberIds: [older.id] }]);
       return Response.json({ model: 'fixture', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
           structure: { creations: [], attachments: [{ targetMemoryId: target.id, title: '', content: summary,
             memberIds: [older.id], confidence: 0.9 }] },

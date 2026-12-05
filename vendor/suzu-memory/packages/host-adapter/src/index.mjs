@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { detectTextLanguage } from '@suzu-memory/core';
 import { archiveChunkPolicyDefaults } from '@suzu-memory/ingestion';
 
 export {
@@ -47,7 +48,6 @@ function assertMemoryClient(memory) {
     "appendEvents",
     "listInputEvents",
     "recoverProcessingEvents",
-    "processPendingEvents",
     "search",
     "setRetrievalSessionHead",
     "bindRetrievalUsageResponse",
@@ -401,7 +401,7 @@ export class ChatHostMemoryAdapter {
           ...(clean(world?.reality) ? { reality: clean(world.reality) } : {}),
         },
         allowCrossWorld: Boolean(world?.allowCrossWorld),
-        options: recallOptions.options,
+        options: { language: detectTextLanguage(normalizedUserText), ...plainObject(recallOptions.options) },
         sourceScope: recallOptions.sourceScope,
         signal: recallOptions.signal,
         persistTrace: !readOnly,

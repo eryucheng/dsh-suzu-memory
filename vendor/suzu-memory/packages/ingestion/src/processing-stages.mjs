@@ -1,3 +1,4 @@
+import { logicalArchiveEventId } from './archive-windows.mjs';
 import { repairExtractionCandidates, requestExtractionOutput, selectCurrentRepairCandidates } from './extraction-repair.mjs';
 import {
   archiveRepairedLongTermEvidence,
@@ -5,8 +6,7 @@ import {
   archiveValidatedLongTermEvidence,
   buildLongTermExtractionRequest,
   DIRECT_USER_AGENT_DM_TOPOLOGY,
-  loadLongTermExtractionSystemPrompt,
-  inspectGeneratedLongTermExtraction, mapExtractionDraft,
+  inspectDecodedLongTermExtraction, inspectGeneratedLongTermExtraction, mapExtractionDraft,
   normalizeGeneratedLongTermExtraction, extractionEntityScope, extractionEntityDeclarationsFor,
 } from "@suzu-memory/extraction";
 import { ensureCompanionRelationshipStructure, locateCausalExcerpt, prepareModelRequest } from "@suzu-memory/core";
@@ -183,13 +183,6 @@ export function companionMessagesFromEvents(events, identity) {
   return messages;
 }
 
-function logicalEventId(event) {
-  return clean(companionEventFragment(event)?.parentEventId)
-    || clean(event?.external_id)
-    || clean(event?.eventId)
-    || clean(event?.id);
-}
-
 function companionArchiveWindows(events, archiveWindows, identity) {
   if (!Array.isArray(archiveWindows) || !archiveWindows.length) return [];
   const assignedWindowByEventId = new Map();
@@ -223,7 +216,7 @@ function companionArchiveWindows(events, archiveWindows, identity) {
   });
   const observedEventIds = new Set();
   for (const event of events) {
-    const eventId = logicalEventId(event);
+    const eventId = logicalArchiveEventId(event);
     const windowIndex = assignedWindowByEventId.get(eventId);
     if (windowIndex === undefined) {
       throw new Error(`Claimed logical input event ${eventId || "(missing id)"} has no archive window.`);
@@ -281,13 +274,13 @@ export function buildCompanionExtractionRequest({
     identity,
     timeZone,
     readEntityHints,
-    systemPrompt: clean(systemPrompt) || loadLongTermExtractionSystemPrompt(),
+    systemPrompt,
   });
 }
 
 export function measureCompanionExtractionRequest({ budget, useCharacters = false, ...options }) {
   if (!useCharacters) return prepareCompanionExtractionPacket({ budget, ...options }).totalTokens;
-  const { request } = buildCompanionExtractionRequest({ ...options, outputLanguage: 'en' });
+  const { request } = buildCompanionExtractionRequest(options);
   return (request.modelInput ?? request.input).length + request.systemPrompt.length
     + JSON.stringify(request.modelSchema ?? request.schema).length + 100;
 }
@@ -302,7 +295,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   memoriesOverride = null, systemPrompt = '', timeZone, sourceIsCurrent, contextIsCurrent, packet, readEntityHints }) {
   const { built, request: generationRequest } = packet ?? buildCompanionExtractionRequest({ events,
     previousContextEvents, continuationGuidanceEvents, archiveWindows, identity, systemPrompt, timeZone, readEntityHints });
-  const timeContext = { ...built, requireRelationshipJudgment: !Array.isArray(memoriesOverride) };
+  const timeContext = built;
   if (Array.isArray(memoriesOverride)) {
     return {
       timeZone: built.timeZone,
@@ -338,7 +331,9 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
   assertEventSourceExecutionCurrent();
   if (!built.personModel.isCurrent()) throw Object.assign(new Error('Person evidence changed during extraction.'),
     { code: 'EVENT_SOURCE_MATERIAL_INELIGIBLE' });
-  const inspected = inspectGeneratedLongTermExtraction(generation.output, timeContext);
+  const inspect = decodeError || typeof generation.output === 'string'
+    ? inspectGeneratedLongTermExtraction : inspectDecodedLongTermExtraction;
+  const inspected = inspect(generation.output, timeContext);
   const messages = annotateCausalSources(built.messages, inspected.causalExcerpts);
   const { failures = [] } = inspected;
   let parsedOutput = inspected.output;
@@ -348,7 +343,7 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
     const currentRefs = sourceIsCurrent ? new Set(messages.filter(sourceIsCurrent).map(message => message.memoryRef)) : null;
     const valid = (parsedOutput?.memories || []).filter(memory => !currentRefs || memory.sourceRefs.every(ref => currentRefs.has(ref)));
     const established = new Map(valid.flatMap(memory => memory.entityMentions || []).map(({ ref, kind, name, aliases, evidence }) =>
-      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.sourceRef, quote: evidence.quote } }) }]));
+      [ref, { ref, kind, name, aliases, ...(evidence && { evidence: { sourceRef: evidence.fragmentRef || evidence.sourceRef, quote: evidence.quote } }) }]));
     let repair = { memories: [], recoveredCount: 0, rejected: [], failures: [], returnedCount: 0, generations: [], state: null };
     const candidates = failures.map(({ candidate, index, error }) => {
       const entities = extractionEntityDeclarationsFor([candidate], inspected.entities, established);
@@ -365,7 +360,6 @@ export async function generateCompanionEventBatch({ events, previousContextEvent
     if (candidates.length) {
       repair = await repairExtractionCandidates({
         state: { candidates, agentId: built.agentId, entityScope: extractionEntityScope(built.messages), entities: [...established.values()], messages, participants: built.participants, timeZone: built.timeZone,
-          requireRelationshipJudgment: true,
           contextWindows: built.archiveWindows.filter(window => window.previousContextMessages.length || window.continuationGuidanceMessages.length)
             .map(({ id, label, previousContextMessages, continuationGuidanceMessages }) => ({ id, label, previousContextMessages, continuationGuidanceMessages })) }, generator, repository: identity.personRepository || execution?.repository,
         sourceIsCurrent, contextIsCurrent, initialMemories: valid,

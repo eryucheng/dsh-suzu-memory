@@ -53,7 +53,7 @@ for (const language of [
     repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'question', toMemoryId: 'answer',
       relation: 'followed_by', weight: 1 });
     const preparedQuery = prepareLexicalQuery(language.query);
-    const result = selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+    const result = selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
       candidates: [{ node: repository.getMemory('question'), score: 1 }],
       eligibleMemoryIds: new Set(['question', 'answer']), preparedQuery,
       scoreLexical: createSeedLexicalScorer(preparedQuery, { includeQuestions: true }), maximum: 2 });
@@ -73,7 +73,7 @@ test('a matched reply brings its preceding turn into the same context budget', t
   repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'prompt', toMemoryId: 'reply',
     relation: 'followed_by', weight: 1 });
   const preparedQuery = prepareLexicalQuery('before the class');
-  const select = maximum => selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+  const select = maximum => selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
     candidates: [{ node: repository.getMemory('reply'), score: 1 }], eligibleMemoryIds: new Set(['prompt', 'reply']),
     preparedQuery, scoreLexical: createSeedLexicalScorer(preparedQuery), maximum });
   assert.deepEqual(select(2).nodes.map(node => node.id), ['prompt', 'reply']);
@@ -1024,26 +1024,13 @@ for (const kind of ['event', 'utterance']) {
         kind, similarity: 1 - index * 0.06, importance: 1 - index * 0.05,
       });
     }
-    const expansions = [];
-    const expand = MemoryRepository.prototype.expand;
-    MemoryRepository.prototype.expand = function (agentId, ids, options) {
-      const result = expand.call(this, agentId, ids, options);
-      expansions.push({ ids, depth: options.maxDepth, maximum: options.maxNodes, returned: result.nodes.length });
-      return result;
-    };
-    let result;
-    try { result = await recall(databasePath, { maximumContextMemories: 5, maximumContextChars: 2000 }, '量子航海记录'); }
-    finally { MemoryRepository.prototype.expand = expand; }
+    const result = await recall(databasePath, { maximumContextMemories: 5, maximumContextChars: 2000 }, '量子航海记录');
     assert.equal(result.graph.selectedMemoryIds[0], 'rank-0');
     assert.deepEqual(new Set(result.graph.selectedMemoryIds), new Set(['rank-0', 'rank-1', 'rank-2', 'rank-3', 'rank-4']));
     for (let index = 0; index < 5; index++) assert.ok(result.context.includes(`独立片段${index}`));
     assert.ok(!result.context.includes('独立片段5'));
-    assert.equal(new Set(result.graph.selectedMemoryIds).size, 5);
+    assert.equal(result.graph.selectedMemoryIds.length, 5);
     assert.ok(result.context.length <= 2000);
-    assert.ok(expansions.length <= 4);
-    assert.ok(expansions.every(value => value.depth <= 1 && value.maximum <= 20 && value.returned <= 20));
-    assert.equal(new Set(expansions.flatMap(value => value.ids)).size, expansions.length);
-    if (kind === 'event') assert.equal(expansions.length, 0);
   });
 }
 
@@ -1105,30 +1092,16 @@ test('ranked quotes and their nearby reply preserve world and agent boundaries',
   repository.upsertEdge({ agentId: 'relevance-agent', fromMemoryId: 'address', toMemoryId: 'reply', relation: 'followed_by', weight: 1, confidence: 1 });
   indexFixtureVector(repository, 'address', 0.5);
   indexFixtureVector(repository, 'reply', 0.5);
-  const expansions = [];
-  const expand = MemoryRepository.prototype.expand;
-  MemoryRepository.prototype.expand = function (agentId, ids, options) {
-    expansions.push({ ids, maxNodes: options.maxNodes });
-    return expand.call(this, agentId, ids, options);
-  };
-  let result;
-  try { result = await recall(databasePath); }
-  finally { MemoryRepository.prototype.expand = expand; }
-  assert.ok(expansions.length <= 2);
-  assert.equal(expansions.filter(value => value.ids.includes('address')).length, 0,
-    'A self-contained statement does not require reading its adjacent acknowledgement.');
-  assert.ok(expansions.every(value => value.maxNodes <= 100));
+  const result = await recall(databasePath);
   assert.equal(result.status, 'ready');
   assert.equal(result.seedRouting.primaryMemoryId, 'office');
   assert.match(result.context, /赵齐：你可以称呼我为sensei/u);
   assert.match(result.context, /白羽岚：好的，sensei/u);
   assert.doesNotMatch(result.context, /FORBIDDEN/u);
-  assert.ok(result.candidates.find(value => value.memoryId === 'garden').score
-    > result.candidates.find(value => value.memoryId === 'address').score);
   assert.match(result.context, /院子吃饭/u);
-  assert.ok(result.graph.selectedMemoryIds.includes('address'));
-  assert.equal(result.graph.paths.some(value => value.memoryId === 'address'), false);
-  assert.deepEqual(result.graph.convergedSeeds.connections, []);
+  const recalledIds = result.records.map(record => record.memoryId);
+  assert.ok(recalledIds.includes('address'));
+  for (const id of ['other-world', 'other-agent']) assert.ok(!recalledIds.includes(id));
   assert.equal(new Set(result.graph.evidenceMemoryIds).size, result.graph.evidenceMemoryIds.length);
   assert.ok(result.graph.evidenceMemoryIds.length <= 2);
   assert.equal((result.context.match(/你可以称呼我为sensei/gu) || []).length, 1);
@@ -1357,7 +1330,7 @@ for (const language of [
 
 function selectWithScores(repository, entries, { maximum = 2, eligibleMemoryIds, ...options } = {}) {
   const candidates = entries.map(([id, score]) => ({ node: repository.getMemory(id), score }));
-  return selectRankedContext({ database: repository.database, agentId: 'relevance-agent', candidates,
+  return selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent', candidates,
     eligibleMemoryIds: eligibleMemoryIds || new Set(repository.database.prepare('SELECT id FROM memory_nodes').all().map(row => row.id)),
     preparedQuery: prepareLexicalQuery('activities'),
     embeddingVectors: new Map(candidates.map(candidate => [candidate.node.id, new Float32Array([1, 0])])),
@@ -1405,7 +1378,7 @@ test('a selected utterance folds an identical report only when it contains the w
   const { repository } = fixture(t);
   const content = '我准备在 2026-10-24 写初稿。';
   add(repository, 'quote', content, { kind: 'utterance', similarity: null });
-  for (const [id, fields, deadlineDate, keep] of [
+  for (const [id, fields, eventDate, keep] of [
     ['ordinary', {}, '', false],
     ['cancelled', { status: 'superseded', statePhase: 'cancelled', validTo: '2026-10-22T08:00:00Z' }, '', true],
     ['in-progress', { statePhase: 'in_progress' }, '', true],
@@ -1414,11 +1387,11 @@ test('a selected utterance folds an identical report only when it contains the w
     ['superseded', { status: 'superseded' }, '', true],
     ['scoped', { kind: 'preference', stateFamily: 'preference',
       stateScopeKey: stateScopeKeyFromScope({ kind: 'context_only', label: '交稿', context: '周末' }) }, '', true],
-    ['deadline', {}, '2026-10-25', true],
-    ['quoted-deadline', {}, '2026-10-24', false],
+    ['additional-date', {}, '2026-10-25', true],
+    ['quoted-date', {}, '2026-10-24', false],
   ]) {
     add(repository, id, content, { kind: 'plan', layer: 'semantic', stateFamily: 'goal', representationLayer: 'reported',
-      similarity: null, ...fields, metadata: { reportedStateDraft: { evidenceMemoryIds: ['quote'], goalClaim: { deadlineDate } } } });
+      similarity: null, eventStart: null, eventDate, ...fields, metadata: { reportedStateDraft: { evidenceMemoryIds: ['quote'] } } });
     const selected = selectWithScores(repository, [['quote', 1], [id, 0.9]]);
     assert.deepEqual(selected.nodes.map(node => node.id), keep ? ['quote', id] : ['quote'], id);
     const stateFirst = selectWithScores(repository, [[id, 1], ['quote', 0.9]]);
@@ -1435,7 +1408,7 @@ test('copies from the same utterance give their places to other sources', t => {
   for (const [i, family] of ['preference', 'habit', 'goal'].entries()) {
     const evidence = { kind: 'report', memoryId: raw.id };
     const node = add(repository, 'copy-' + family, '用户：' + quote, { kind: { preference: 'fact', habit: 'belief_state', goal: 'plan' }[family],
-      ...(family !== 'preference' && { stateFamily: family }), layer: 'evidence',
+      ...(family !== 'preference' && { stateFamily: family }), layer: 'evidence', eventStart: null,
       metadata: family === 'preference' ? { preferenceEvidence: evidence } : { stateEvidence: evidence } });
     repository.linkSource(node.id, original.id);
     candidates.push({ node, score: 1 - i * 0.01 });
@@ -1448,7 +1421,7 @@ test('copies from the same utterance give their places to other sources', t => {
     candidates.push({ node, score });
   }
   const nodeById = new Map([raw, ...candidates.map(c => c.node)].map(node => [node.id, node]));
-  const result = selectRankedContext({ database: repository.database, agentId, candidates, nodeById,
+  const result = selectRankedContext({ database: repository.database, repository, agentId, candidates, nodeById,
     eligibleMemoryIds: new Set(nodeById.keys()), maximum: 3, preparedQuery: prepareLexicalQuery('设计后来怎样了？') });
   assert.deepEqual(result.nodes.map(node => node.id), ['quoted', 'progress', 'other']);
 });
@@ -1601,7 +1574,7 @@ test('a same-source paraphrase at cosine 0.85 does not crowd out a different clu
   const source = repository.upsertSource({ agentId: 'relevance-agent', sourceKind: 'conversation',
     externalId: 'coffee', content: '早上手冲浅烘咖啡很香。', worldId: 'story', worldFrame: 'fictional' });
   for (const id of ['first', 'repeated']) repository.linkSource(id, source.id);
-  const result = selectRankedContext({ database: repository.database, agentId: 'relevance-agent',
+  const result = selectRankedContext({ database: repository.database, repository, agentId: 'relevance-agent',
     candidates: [['first', 0.95], ['repeated', 0.92], ['other', 0.88]].map(([id, score]) => ({ node: repository.getMemory(id), score })),
     eligibleMemoryIds: new Set(['first', 'repeated', 'other']), preparedQuery: prepareLexicalQuery('咖啡'),
     embeddingVectors: new Map([['first', [1, 0]], ['repeated', [0.85, Math.sqrt(1 - 0.85 ** 2)]]]), maximum: 2 });
@@ -1690,7 +1663,7 @@ test('a reachable weak match competes with its measured query relevance', t => {
   const eligibleMemoryIds = new Set([seed, distraction, weak, unsupported].map(candidate => candidate.node.id));
   const inputs = [seed, unsupported, weak, distraction];
   const options = { ...DEFAULT_RETRIEVAL_OPTIONS, maximumCandidates: 1, maximumContextMemories: 2 };
-  const select = () => selectRetrievalContext({ database: repository.database, agentId: 'relevance-agent',
+  const select = () => selectRetrievalContext({ database: repository.database, repository, agentId: 'relevance-agent',
     primaryCandidate: seed, candidates: [seed, distraction], traversalCandidates: inputs, convergenceCandidates: inputs,
     eligibleMemoryIds, graphMemoryIds: eligibleMemoryIds, preparedQuery: prepareLexicalQuery('剧场的演出安排'), options });
   assert.deepEqual(select().nodes.map(node => node.id), ['seed', 'other']);

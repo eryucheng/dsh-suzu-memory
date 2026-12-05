@@ -54,10 +54,8 @@ function temporaryDirectory() {
 
 function fakeMemory() {
   const calls = [];
-  const inputEvents = [];
   return {
     calls,
-    inputEvents,
     async bindRewardObservation(options) {
       calls.push(["follow-up", options]);
       return { id: "reward-observation-1" };
@@ -81,26 +79,11 @@ function fakeMemory() {
     },
     async listInputEvents(options = {}) {
       calls.push(["list-events", options]);
-      const statuses = Array.isArray(options.statuses) ? options.statuses : [];
-      const rows = inputEvents.filter((event) => (
-        (!statuses.length || statuses.includes(event.status))
-        && (!options.hostId || event.metadata?.host?.id === options.hostId)
-        && (!options.sessionId || event.metadata?.host?.sessionId === options.sessionId)
-      ));
-      const offset = Number(options.offset || 0);
-      const limit = Number(options.limit || 100);
-      return { items: rows.slice(offset, offset + limit), total: rows.length, offset, limit };
+      return { items: [], total: 0 };
     },
     async recoverProcessingEvents(options = {}) {
       calls.push(["recover-events", options]);
       return { recovered: 0, batches: [] };
-    },
-    async processPendingEvents(options = {}) {
-      calls.push(["process-events", options]);
-      const selected = new Set(options.candidateEventIds || []);
-      const selectedRows = inputEvents.filter((event) => selected.has(event.id) && event.status === "pending");
-      selectedRows.forEach((event) => { event.status = "archived"; });
-      return { status: selectedRows.length ? "processed" : "skipped", eventsProcessed: selectedRows.length };
     },
     async bindRetrievalUsageResponse(options) {
       calls.push(["response", options]);
@@ -136,6 +119,17 @@ test("read-only recall leaves feedback and session bindings untouched, including
   assert.deepEqual(memory.calls, []);
 });
 
+test('session end flushes through maintenance without a direct event processor', async () => {
+  const memory = fakeMemory();
+  const adapter = createChatHostMemoryAdapter({ memory, hostId: 'test', identity: IDENTITY });
+  const flushed = await adapter.onSessionEnd({ sessionId: 'one', lane: 'semantic' });
+  assert.equal(flushed.status, 'completed');
+  const [, { lane, processInputEvents, chunkPolicy: { hostId, sessionId, flush } }] =
+    memory.calls.find(([name]) => name === 'maintenance');
+  assert.deepEqual({ lane, processInputEvents, hostId, sessionId, flush },
+    { lane: 'semantic', processInputEvents: true, hostId: 'test', sessionId: 'one', flush: true });
+});
+
 test('length maintenance releases drained sessions instead of repeating a pass for each old session', async () => {
   const memory = fakeMemory();
   memory.maintenanceStatus = async () => ({ work: { pending: { tasks: 0, stateRequests: 0, consolidation: 0 }, total: 0, completed: {}, failures: 0, deferred: { tasks: 0 } } });
@@ -146,6 +140,12 @@ test('length maintenance releases drained sessions instead of repeating a pass f
   memory.calls.length = 0;
   await adapter.onSessionEnd();
   assert.equal(memory.calls.filter(call => call[0] === 'maintenance').length, 1);
+});
+
+test('the host adapter rejects a client without runMaintenance', () => {
+  const memory = fakeMemory();
+  delete memory.runMaintenance;
+  assert.throws(() => createChatHostMemoryAdapter({ memory, hostId: 'test', identity: IDENTITY }), /runMaintenance/);
 });
 
 test('length maintenance retains failures from an earlier session when the last session succeeds', async () => {
@@ -376,6 +376,8 @@ test("intervention policy uses a structured LLM only for an ambiguous turn", asy
     recentMessages: [{ role: "assistant", content: "你想继续聊哪个事情？" }],
   });
   assert.equal(request.schemaName, "memory-intervention-decision-v1");
+  const reasons = request.modelSchema.properties.reasonCode;
+  for (const reason of request.schema.properties.reasonCode.enum) assert.ok(reasons.description.includes(`${reason}=`));
   assert.match(request.input, /那家店怎么样/u);
   assert.equal(result.action, "recall");
   assert.equal(result.query, "用户提到的那家店是什么店");
@@ -784,36 +786,19 @@ test('idle success preserves historical failures in progress', async () => {
   assert.deepEqual(result.failures, []);
 });
 
-test("idle isolates one session archive failure and still maintains later sessions", async () => {
+test("idle reports a rejected maintenance call and forwards the lane to later sessions", async () => {
   const memory = fakeMemory();
   const adapter = createChatHostMemoryAdapter({ memory, hostId: "codex", identity: IDENTITY });
-  const failingTurn = await adapter.afterReply({
-    sessionId: "temporarily-failing-session",
-    turnId: "turn-1",
-    userMessage: { text: "第一段会暂时提取失败。" },
-    assistantMessage: { text: "我会稍后再整理。" },
-  });
-  const healthyTurn = await adapter.afterReply({
-    sessionId: "healthy-session",
-    turnId: "turn-1",
-    userMessage: { text: "第二段应该继续归档。" },
-    assistantMessage: { text: "这段会照常整理。" },
-  });
-  memory.inputEvents.push(
-    // The repository exposes its stable event id as `id`; turn construction
-    // intentionally calls the wire-field `eventId`. Mirror that boundary in
-    // this fake so the archive planner exercises the real candidate path.
-    ...failingTurn.events.map((event) => ({ ...event, id: event.eventId, status: "pending" })),
-    ...healthyTurn.events.map((event) => ({ ...event, id: event.eventId, status: "pending" })),
-  );
-  let attempts = 0;
-  memory.runMaintenance = async options => {
-    memory.calls.push(['maintenance', options]);
-    attempts++;
-    if (attempts === 1) throw Object.assign(new Error('Temporary extraction transport failure.'), { code: 'TEMPORARY_EXTRACTION_FAILURE' });
-    memory.inputEvents.filter(event => event.metadata.host.sessionId === options.chunkPolicy.sessionId)
-      .forEach(event => { event.status = 'archived'; });
-    return { status: 'completed', semantic: { inputBatches: [{ status: 'processed' }] } };
+  for (const sessionId of ["temporarily-failing-session", "healthy-session"]) {
+    await adapter.afterReply({ sessionId, turnId: "turn-1", userMessage: { text: "A host message." } });
+  }
+  const attempts = [];
+  memory.runMaintenance = async ({ lane, chunkPolicy: { sessionId } }) => {
+    attempts.push([lane, sessionId]);
+    if (sessionId === "temporarily-failing-session") {
+      throw Object.assign(new Error("Temporary maintenance failure."), { code: "TEMPORARY_MAINTENANCE_FAILURE" });
+    }
+    return { status: "completed" };
   };
 
   const completed = await adapter.onIdle({ lane: "embedding" });
@@ -822,19 +807,9 @@ test("idle isolates one session archive failure and still maintains later sessio
   assert.equal(completed.input.length, 2);
   assert.equal(completed.input[0].status, "failed");
   assert.equal(completed.input[0].sessionId, "temporarily-failing-session");
-  assert.equal(completed.input[0].error.code, "TEMPORARY_EXTRACTION_FAILURE");
+  assert.equal(completed.input[0].error.code, "TEMPORARY_MAINTENANCE_FAILURE");
   assert.equal(completed.input[1].status, "completed");
   assert.equal(completed.input[1].sessionId, "healthy-session");
   assert.deepEqual(completed.failures.map((item) => item.sessionId), ["temporarily-failing-session"]);
-  assert.equal(memory.calls.filter((item) => item[0] === "maintenance").length, 2);
-  assert.equal(
-    memory.inputEvents.filter((event) => event.metadata.host.sessionId === "temporarily-failing-session"
-      && event.status === "pending").length,
-    2,
-  );
-  assert.equal(
-    memory.inputEvents.filter((event) => event.metadata.host.sessionId === "healthy-session"
-      && event.status === "archived").length,
-    2,
-  );
+  assert.deepEqual(attempts, [["embedding", "temporarily-failing-session"], ["embedding", "healthy-session"]]);
 });

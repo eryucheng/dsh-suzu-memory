@@ -11,13 +11,13 @@ import { runImmediateMemoryMaintenance } from '@suzu-memory/maintenance';
 import {
   MemoryRepository,
   inputEventContentHash,
-  SCHEMA_VERSION,
   memoryRetrievalContextSourceHash,
   measureModelInputTokens,
   openMemoryDatabase,
   proposeMemoryStructure,
   proposeMemoryRelation,
   readOrganizationInput,
+  sqliteFilePath,
   validateStructureMembership,
 } from "@suzu-memory/core";
 
@@ -46,11 +46,16 @@ test('structure confirmation only records review and the confirmed contribution 
     return { original, savedDuplicate };
   });
   const topicId = original.result_memory_id;
+  const topicMembers = () => service.withRepository(repository =>
+    repository.listTopicMembers({ agentId, topicId }).map(memory => memory.id).sort());
+  assert.deepEqual(topicMembers(), ['a', 'b']);
   const embeddingTasks = () => service.withRepository(repository => repository.listMaintenanceTasks(agentId, { taskTypes: ['memory-embedding'] })
     .filter(task => task.payload.memoryIds.includes(topicId)).map(task => task.id));
   const queued = embeddingTasks();
   const confirmed = service.resolveHighLevelProposal('structure', original.id, { action: 'accept', actor: 'confirmed-by' });
   assert.equal(confirmed.resolution.memory.id, topicId);
+  assert.equal(confirmed.resolution.memory.content, candidate.content);
+  assert.deepEqual(topicMembers(), ['a', 'b']);
   assert.deepEqual(embeddingTasks(), queued, 'Confirmation must not schedule the already-applied result again.');
   assert.equal(service.getReviewConsoleProposal('structure', original.id).permissions.canRevoke, true);
 
@@ -398,9 +403,11 @@ test("service persists the real retriever trace without changing retrieval behav
   assert.equal(result.trace.metadata.naturalDecay.enabled, true);
   assert.equal(
     result.trace.metadata.naturalDecay.configurationVersion,
-    "companion-natural-decay-v2",
+    "companion-natural-decay-v3",
   );
   assert.equal(result.trace.metadata.naturalDecay.model, "shifted-power-law");
+  assert.equal(result.trace.metadata.naturalDecay.floor, 0.88);
+  assert.equal(result.trace.metadata.naturalDecay.maximumScoreReduction, 0.04);
   assert.equal(result.trace.metadata.naturalDecay.equivalentHalfLifeDays, 90);
   assert.equal(result.trace.metadata.plasticity.enabled, false);
   assert.equal(result.trace.metadata.recallReactivation.enabled, true);
@@ -456,28 +463,15 @@ test("trace persistence and activation can be selected independently", async () 
   assert.equal(replay.trace.reactivation.applied, 0);
   assert.equal(service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 1);
   service.reactivateRecall({ activationId: "message-b", memoryIds: ["event-museum"], now: options.now });
+  const state = service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum"));
   const reopened = closeAfterTests(createMemoryService({ dataRoot: service.paths.dataRoot, agentId: service.agentId }));
   assert.equal(reopened.reactivateRecall({ activationId: "message-a", memoryIds: ["event-museum"], now: options.now }).applied, 0);
+  assert.deepEqual(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")), state);
   assert.equal(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 2);
   assert.equal(reopened.reactivateRecall({ activationId: "policy-off", memoryIds: ["event-museum"],
     options: { recallReactivation: { enabled: false } } }).status, "disabled");
   assert.equal(reopened.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")).activation_count, 2);
   await assert.rejects(service.search("科技馆", { ...options, persistTrace: false, reactivate: true }), /stable activationId/);
-});
-
-test("receipt migration preserves existing activation state", async () => {
-  const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
-  service.initialize();
-  seedMemory(service);
-  const recalled = await service.search("科技馆", { reactivate: true });
-  const previous = service.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum"));
-  service.withRepository((_repository, database) => database.exec("DROP TABLE memory_recall_reactivation_receipts; DELETE FROM schema_migrations WHERE version=44"));
-  const migrated = closeAfterTests(createMemoryService({ dataRoot: service.paths.dataRoot, agentId: service.agentId }));
-  assert.equal(migrated.info().database.schemaVersion, SCHEMA_VERSION);
-  assert.deepEqual(migrated.withRepository(repository => repository.getMemoryRecallReactivationState(service.agentId, "event-museum")), previous);
-  const reapplication = migrated.withRepository(repository => repository.applyRecallReactivation({ agentId: service.agentId,
-    traceId: recalled.trace.id, policy: service.defaults.retrieval.recallReactivation }));
-  assert.equal(reapplication.applied, 0);
 });
 
 test("service scopes explicit worlds end-to-end without breaking unscoped callers", async () => {
@@ -559,7 +553,9 @@ test("service allows an explicit retrieval configuration to disable product natu
     now: "2026-07-30T12:00:00.000Z",
   });
   assert.equal(result.status, "ready");
-  assert.equal(result.trace.metadata.naturalDecay.enabled, false);
+  assert.deepEqual(result.trace.metadata.naturalDecay, { enabled: false });
+  assert.equal(result.candidates[0].naturalDecay, null);
+  assert.equal(result.trace.metadata.seedRouting.candidates[0].naturalDecay, null);
 });
 
 test("service exposes the existing structured brain snapshot", () => {
@@ -609,7 +605,7 @@ test("service exposes a durable full association-graph rebuild", () => {
   )), true);
 });
 
-test("service uses pending structural nodes immediately and confirms them after review", async () => {
+test("service recalls a materialized pending episode before opening review and confirmation preserves it", async () => {
   const service = closeAfterTests(createMemoryService({ dataRoot: temporaryDirectory(), agentId: "agent-test" }));
   service.initialize();
   const proposal = service.withRepository((repository) => {
@@ -655,6 +651,12 @@ test("service uses pending structural nodes immediately and confirms them after 
     });
   });
 
+  const episodeId = proposal.result_memory_id;
+  const recall = () => service.search("还记得科技馆和之后的晚饭吗", { persistTrace: false });
+  assert.ok((await recall()).graph.selectedMemoryIds.includes(episodeId));
+  const provisional = service.getMemory(episodeId).memory;
+  assert.equal(provisional.metadata.structureReviewState, "pending");
+
   const pending = service.listHighLevelProposals();
   assert.equal(pending.total, 1);
   assert.equal(pending.items[0].type, "structure");
@@ -673,23 +675,20 @@ test("service uses pending structural nodes immediately and confirms them after 
   assert.equal(consoleDetail.evidence[0].content, "我今天去了科技馆，回来以后还去吃了晚饭。");
   assert.equal(consoleDetail.evidence[0].speaker, "User");
   assert.equal(consoleDetail.permissions.canAccept, true);
-  assert.equal(consoleDetail.proposal.result_memory_id, proposal.result_memory_id);
-  assert.equal(service.getMemory(proposal.result_memory_id).memory.metadata.structureReviewState, "pending");
-  assert.ok((await service.search("还记得科技馆和之后的晚饭吗", {
-    persistTrace: false,
-  })).graph.selectedMemoryIds.includes(proposal.result_memory_id));
+  assert.equal(consoleDetail.proposal.result_memory_id, episodeId);
   const accepted = service.resolveHighLevelProposal("structure", proposal.id, {
     action: "accept",
     actor: "human:test",
     reason: "同一次出行。",
   });
   assert.equal(accepted.resolution.status, "accepted");
-  assert.equal(accepted.resolution.memory.kind, "episode");
+  const confirmed = service.getMemory(episodeId).memory;
+  assert.equal(accepted.resolution.memory.id, episodeId);
+  assert.equal(confirmed.metadata.structureReviewState, "accepted");
+  assert.equal(confirmed.title, provisional.title);
+  assert.equal(confirmed.content, provisional.content);
   assert.deepEqual(accepted.maintenance.queued, []);
-  const recalled = await service.search("还记得科技馆和之后的晚饭吗", {
-    persistTrace: false,
-  });
-  assert.ok(recalled.graph.selectedMemoryIds.includes(accepted.resolution.memory.id));
+  assert.ok((await recall()).graph.selectedMemoryIds.includes(episodeId));
   assert.equal(service.listHighLevelProposals().total, 0);
   assert.equal(service.listHighLevelProposals({ reviewStates: ["accepted"] }).total, 1);
 });
@@ -1655,6 +1654,37 @@ for (const depth of ['normal', 'deep']) test(`service creates verified backups a
     service.getMemory("event-museum").memory.content,
     "用户上周六去了科技馆，并参观了机器人展。",
   );
+});
+
+test('backup preview, creation, restore and import reject a future database without touching source or target', t => {
+  const options = agentId => ({ dataRoot: temporaryDirectory(), agentId });
+  const source = closeAfterTests(createMemoryService(options('schema-source')));
+  const target = closeAfterTests(createMemoryService(options('schema-target')));
+  source.initialize();
+  target.initialize();
+  seedMemory(target);
+  const file = source.paths.databasePath;
+  const writer = new DatabaseSync(sqliteFilePath(file));
+  t.after(() => writer.close());
+  writer.exec("INSERT INTO schema_migrations VALUES (75, 'newer-engine', '2026-12-06T00:00:00Z')");
+  const bytes = file => ['', '-wal', '-shm', '-journal'].map(suffix =>
+    fs.existsSync(file + suffix) ? fs.readFileSync(file + suffix) : null);
+  const original = bytes(file);
+  const targetBefore = bytes(target.paths.databasePath);
+  const confirm = { confirmAgentId: target.agentId };
+  const destinationPath = path.join(temporaryDirectory(), 'denied-backup.db');
+  for (const action of [
+    () => target.inspectDatabaseBackup(file),
+    () => target.inspectDatabaseImport(file),
+    () => target.restoreDatabaseBackup(file, confirm),
+    () => target.importDatabaseAsAgent(file, confirm),
+    () => source.backupDatabase({ destinationPath }),
+  ]) {
+    assert.throws(action, { code: 'MEMORY_SCHEMA_TOO_NEW', found: 75 });
+    assert.deepEqual(bytes(file), original);
+    assert.deepEqual(bytes(target.paths.databasePath), targetBefore);
+    assert.equal(fs.existsSync(destinationPath), false);
+  }
 });
 
 test("service imports another Agent database by rebinding its scoped records to the target Agent", async () => {

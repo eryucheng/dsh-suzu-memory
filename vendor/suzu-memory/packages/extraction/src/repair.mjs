@@ -1,5 +1,5 @@
-import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_MODEL_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
-  parseGeneratedLongTermExtraction, parseExtractionEntities } from './prompt.mjs';
+import { LONG_TERM_EXTRACTION_SCHEMA, decodeExtractionEntities, decodeLongTermExtractionOutput,
+  parseDecodedLongTermExtraction, parseDecodedExtractionEntities, extractionRepairDraftProperties } from './prompt.mjs';
 import { extractionJsonText, recoverStructuredDraft } from './structured-draft.mjs';
 
 const objectSchema = properties => ({ type: 'object', additionalProperties: false,
@@ -9,29 +9,30 @@ const reason = { type: 'string', minLength: 1 };
 const sourceRefs = LONG_TERM_EXTRACTION_SCHEMA.properties.memories.items.properties.sourceRefs;
 const repaired = { type: 'string', enum: ['repaired'] };
 
-function extractionRepairSchema(extractionSchema, mode = 'mixed') {
-  const { entities, memories } = extractionSchema.properties;
+function extractionRepairSchema({ entities, memories }, mode = 'mixed', evidenceRefs = sourceRefs, forModel = false) {
+  const failureStatuses = forModel ? [['rejected', 'pending']] : [['rejected'], ['pending']];
   return { ...objectSchema({
     ...(mode === 'evidence' ? {} : { entities }),
     results: { type: 'array', items: { type: 'object', anyOf: [
-      ...(mode === 'drafts' ? [] : [objectSchema({ candidateIndex, status: repaired, sourceRefs })]),
+      ...(mode === 'drafts' ? [] : [objectSchema({ candidateIndex, status: repaired, sourceRefs: evidenceRefs })]),
       ...(mode === 'evidence' ? [] : [objectSchema({ candidateIndex, status: repaired,
         memories: { type: 'array', minItems: 1, items: memories.items } })]),
-      ...['rejected', 'pending'].map(status => objectSchema({ candidateIndex,
-        status: { type: 'string', enum: [status] }, reason })),
+      ...failureStatuses.map(statuses => objectSchema({ candidateIndex, status: { type: 'string', enum: statuses }, reason })),
     ] } },
   }), required: ['results'] };
 }
 
-export const LONG_TERM_EXTRACTION_REPAIR_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_SCHEMA);
-export const LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA, 'drafts');
-const modelSchemas = {
-  drafts: LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA,
-  mixed: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA),
-  evidence: extractionRepairSchema(LONG_TERM_EXTRACTION_MODEL_SCHEMA, 'evidence'),
-};
+export const LONG_TERM_EXTRACTION_REPAIR_SCHEMA = extractionRepairSchema(LONG_TERM_EXTRACTION_SCHEMA.properties);
+const modelSchemas = Object.fromEntries(['zh', 'en'].map(language => {
+  const properties = extractionRepairDraftProperties(language);
+  return [language, Object.fromEntries(['drafts', 'mixed', 'evidence'].map(mode =>
+    [mode, extractionRepairSchema(properties, mode, properties.sourceRefs, true)]))];
+}));
+export const LONG_TERM_EXTRACTION_REPAIR_MODEL_SCHEMA = modelSchemas.zh.drafts;
 
-export function extractionRepairModelSchema(mode) { return modelSchemas[mode]; }
+export function extractionRepairModelSchema(mode, language) {
+  return modelSchemas[language === 'en' ? 'en' : 'zh'][mode];
+}
 
 export function readExtractionRepairResponse(output, { recoverMalformed = true } = {}) {
   let parsed = output;
@@ -91,13 +92,17 @@ export function parseExtractionRepairResultEnvelope(result) {
 }
 
 export function parseGeneratedExtractionRepair(output, context) {
+  const parsed = typeof output === 'string' ? JSON.parse(extractionJsonText(output)) : output;
+  return parseDecodedExtractionRepair(decodeExtractionRepairOutput(parsed, context), context);
+}
+
+export function parseDecodedExtractionRepair(output, context) {
   const parsed = readExtractionRepairResponse(output, { recoverMalformed: false });
-  const entities = parseExtractionEntities(parsed.entities);
+  const entities = parseDecodedExtractionEntities(parsed.entities);
   return { ...(Object.hasOwn(parsed, 'entities') ? { entities } : {}), results: parsed.results.map(result => {
     const envelope = parseExtractionRepairResultEnvelope(result);
     if (envelope.status !== 'repaired' || envelope.sourceRefs) return envelope;
-    const { memories } = parseGeneratedLongTermExtraction({ entities, memories: envelope.memories },
-      { ...context, discardLegacyTimeEvidence: true });
+    const { memories } = parseDecodedLongTermExtraction({ entities, memories: envelope.memories }, context);
     return { ...envelope, memories };
   }) };
 }

@@ -1,11 +1,43 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as analysis from '@suzu-memory/analysis';
-import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, parseGeneratedLongTermExtraction, normalizeGeneratedLongTermExtraction } from '@suzu-memory/extraction';
+import { LONG_TERM_EXTRACTION_SCHEMA, LONG_TERM_EXTRACTION_REPAIR_SCHEMA, buildLongTermExtractionRequest,
+  parseGeneratedLongTermExtraction, normalizeGeneratedLongTermExtraction } from '@suzu-memory/extraction';
 import { MEMORY_STRUCTURE_OUTPUT_SCHEMA, MEMORY_RELATION_OUTPUT_SCHEMA } from '@suzu-memory/structurer';
 import { MEMORY_RETRIEVAL_CONTEXT_PROPOSAL_SCHEMA, MEMORY_RETRIEVAL_CONTEXT_CRITIC_SCHEMA } from '@suzu-memory/embedding-indexer';
 import { assertMemoryTaskRequest, validateMemoryTaskOutput } from '../src/index.mjs';
 import { createOpenAiCompatibleStructuredGenerator } from '../../providers/src/index.mjs';
+import { modelOutputContract, modelOutputFields } from '../../../test/support/model-output-fields.mjs';
+
+test('external extraction decodes each reply once without changing its evidence references', () => {
+  const { request } = buildLongTermExtractionRequest({ messages: [
+    { id: 'walk', role: 'user', speaker: 'Lin', timestamp: '2026-08-04T09:00:00Z', text: 'Lin walked to the pier.' },
+  ] });
+  const decode = request.decodeOutput;
+  let calls = 0;
+  request.decodeOutput = wire => {
+    calls++;
+    return decode(wire);
+  };
+  const wire = { memories: [{ classification: { category: 'event' }, title: 'Walk', content: 'Lin walked to the pier.',
+    subject: { name: 'Lin' }, evidence: ['M0001.1'], evidenceMode: 'explicit', temporalState: 'completed',
+    time: null, confidence: 1, importance: 0.5 }] };
+  const original = structuredClone(wire);
+  assert.deepEqual(validateMemoryTaskOutput(request, wire).memories, [{
+    classification: { category: 'event' }, title: 'Walk', content: 'Lin walked to the pier.',
+    subject: { name: 'Lin' }, actors: [], reality: 'real', sourceRefs: ['M0001'],
+    evidenceMode: 'explicit', temporalState: 'completed', revisionAction: 'add',
+    time: null, confidence: 1, importance: 0.5,
+  }]);
+  assert.equal(calls, 1);
+  assert.deepEqual(wire, original);
+
+  const unknown = { memories: [{ ...original.memories[0], evidence: ['M0001.1', 'M9999'] }] };
+  const originalUnknown = structuredClone(unknown);
+  assert.throws(() => validateMemoryTaskOutput(request, unknown), { code: 'MEMORY_TASK_SCHEMA_INVALID' });
+  assert.equal(calls, 2);
+  assert.deepEqual(unknown, originalUnknown);
+});
 
 test('relation contracts accept scoped explanatory relations', () => {
   const legacy = { relation: 'causes', fromMemoryId: 'a', toMemoryId: 'b', evidenceSourceIds: ['s'], confidence: 0.9,
@@ -15,6 +47,7 @@ test('relation contracts accept scoped explanatory relations', () => {
     const output = validateMemoryTaskOutput(v2, { proposals: [{ ...legacy, relation, scope: 'Night-shift period.' }] });
     assert.equal(output.proposals[0].scope, 'Night-shift period.');
   }
+  validateMemoryTaskOutput(v2, { proposals: [legacy, { ...legacy, scope: null }] });
   validateMemoryTaskOutput(v2, { proposals: [] });
   assert.throws(() => validateMemoryTaskOutput(v2, { proposals: [{ ...legacy, scope: [] }] }));
 });
@@ -22,18 +55,20 @@ test('relation contracts accept scoped explanatory relations', () => {
 test('extraction contracts retain typed targets without replicating the common memory body', async () => {
   const request = { schemaName: 'long-term-memory-extraction-v4', schema: LONG_TERM_EXTRACTION_SCHEMA };
   const original = structuredClone(request.schema);
-  let wireSchema;
+  let payload;
   const generator = createOpenAiCompatibleStructuredGenerator({
     connection: { baseUrl: 'https://api.example.test', model: 'fixture', apiKey: 'secret' },
     fetchImpl: async (_url, options) => {
-      wireSchema = JSON.parse(JSON.parse(options.body).messages[0].content.split('\n').at(-1));
+      payload = JSON.parse(options.body);
       return { ok: true, json: async () => ({ choices: [{ message: { content: '{"memories":[]}' } }] }) };
     },
   });
   await generator(request);
   assert.deepEqual(request.schema, original);
-  assert.deepEqual(wireSchema, original);
-  assert.equal(Object.hasOwn(wireSchema.properties.memories.items, 'anyOf'), false);
+  assert.deepEqual(modelOutputFields(payload), new Set(Object.keys(original.properties)));
+  const contract = modelOutputContract(payload);
+  assert.equal(contract.match(/\bclassification: /gu).length, 1);
+  assert.equal(contract.match(/\btemporalState: /gu).length, 1);
   const base = { title: '小林负责蓝色书架', content: '小林负责蓝色书架。',
     subject: { name: '小林' }, actors: [], reality: 'real', evidenceMode: 'explicit',
     temporalState: 'current', revisionAction: 'add', time: null, confidence: 0.9, importance: 0.5, sourceRefs: ['M0001'] };
@@ -70,7 +105,7 @@ test('extraction contracts retain typed targets without replicating the common m
   assert.deepEqual(validateMemoryTaskOutput(request, { memories: [event] }).memories, [event]);
   const { time: omittedTime, ...withoutTime } = event;
   const invalidTime = { ...event, time: { date: '日期待定', start: 1234 } };
-  for (const draft of [withoutTime, { ...event, time: { unit: 'week', offset: 1 } }, invalidTime]) {
+  for (const draft of [withoutTime, { ...event, time: { offset: '1week' } }, invalidTime]) {
     assert.deepEqual(validateMemoryTaskOutput(request, { memories: [draft] }).memories, [event]);
   }
   const causal = { memories: [{ ...event, title: '参观取消', content: '小林因为博物馆闭馆取消了参观。' }],
@@ -112,7 +147,7 @@ test('extraction contracts retain typed targets without replicating the common m
   assert.throws(() => validateMemoryTaskOutput(request, { entities: [entityWithoutKind], memories: [withEntity] }),
     { code: 'MEMORY_TASK_SCHEMA_INVALID' });
   await generator(repair);
-  assert.deepEqual(wireSchema, repair.schema);
+  assert.deepEqual(modelOutputFields(payload), new Set(Object.keys(repair.schema.properties)));
   assert.throws(() => assertMemoryTaskRequest({ ...request, schemaName: 'long-term-memory-extraction-v2' }), /Unknown Memory task/);
 });
 
@@ -161,4 +196,26 @@ test('combined consolidation validates both child domains and disallows undeclar
   validateMemoryTaskOutput(request, output);
   assert.throws(() => validateMemoryTaskOutput(request, { ...output, relations: { proposals: [{}] } }));
   assert.throws(() => validateMemoryTaskOutput(request, { ...output, extra: {} }));
+});
+test('state judgment validates the declared lane and only normalizes the reply container', () => {
+  for (const stateFamily of ['general', 'identity', 'preference', 'relationship']) {
+    const tasks = [{ taskId: 't1', stateAnalysisRequestId: 'state-request',
+      ...(stateFamily === 'general' && { family: 'belief' }) }];
+    const call = { schemaName: analysis.STATE_JUDGMENT_SCHEMA_NAME, stateFamily, promptLanguage: 'en',
+      schema: analysis.stateJudgmentSchema(stateFamily), modelSchema: analysis.stateJudgmentSchema(stateFamily, 'en'),
+      stateAnalysisTasks: tasks };
+    assertMemoryTaskRequest(call);
+    const results = [null, { taskId: 't99' }, { taskId: 't1', extra: true }, { taskId: 't1' }];
+    assert.deepEqual(validateMemoryTaskOutput(call, { results, extra: true }), { results });
+    assert.deepEqual(validateMemoryTaskOutput(call, { results: [] }), { results: [] });
+    for (const bad of [null, [], {}, { results: 'bad' }]) {
+      assert.throws(() => validateMemoryTaskOutput(call, bad),
+        { code: 'MEMORY_TASK_SCHEMA_INVALID', retryReason: 'malformed-results-container' });
+    }
+    for (const altered of [{ schema: {} }, { modelSchema: {} }, { stateAnalysisTasks: [{ ...tasks[0], taskId: 't2' }] },
+      { stateAnalysisTasks: [...tasks, { ...tasks[0], taskId: 't2' }] }]) {
+      assert.throws(() => validateMemoryTaskOutput({ ...call, ...altered }, {}),
+        error => error.code === 'MEMORY_TASK_SCHEMA_INVALID' && !error.retryReason);
+    }
+  }
 });

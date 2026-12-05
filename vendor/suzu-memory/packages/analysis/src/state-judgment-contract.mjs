@@ -1,4 +1,4 @@
-import { calendarArgumentFields, MEMORY_STATE_FAMILIES, RELATIONSHIP_DIMENSIONS,
+import { MEMORY_STATE_FAMILIES, RELATIONSHIP_DIMENSIONS,
   PREFERENCE_SCOPE_KINDS, PREFERENCE_BEHAVIOR_SIGNALS, KINSHIP_ROLE_ALIASES } from '@suzu-memory/core';
 
 const object=(properties, required=Object.keys(properties))=>({type:'object',properties,required,additionalProperties:false});
@@ -19,17 +19,10 @@ const common={
   confidence:{type:'number',minimum:0,maximum:1},
   reason:string,
 };
-const { through, ...deadlineCalendarFields } = calendarArgumentFields('来源发言日');
-const deadline=array(object({
-  sourceId:{ ...string, description:'说出期限的原话来源编号。' },
-  relation:{ ...choices('before on-or-before'), description:'before=在该日之前。on-or-before=最晚该日，含当天。' },
-  ...deadlineCalendarFields,
-  boundary:{ ...choices('none start end'), description:'周期起点用 start，周期末尾用 end，具体日期用 none。' },
-}, ['sourceId', 'relation', 'boundary']));
-const extensions={
+const extensions = language => ({
   goal:{intent:choices('wish considering intention plan commitment open_loop external_requirement none unknown'),
     phase:choices('active in_progress blocked paused completed cancelled abandoned historical future unknown'),
-    responsibility:choices('subject shared other unknown'),deadline},
+    responsibility:choices('subject shared other unknown')},
   condition:{conditionKind:choices('work health resource time institutional social environmental emotional other unknown'),
     effect:choices('constrains enables explains none unknown')},
   habit:{pattern:choices('single repeated habitual interrupted stopped none unknown'),
@@ -39,11 +32,13 @@ const extensions={
   preference:{scopeKind:{type:'string',enum:[...PREFERENCE_SCOPE_KINDS,'unknown']},
     signal:{type:'string',enum:[...PREFERENCE_BEHAVIOR_SIGNALS,'none','unknown']}},
   relationship:{relationType:{type:'string',enum:[...RELATIONSHIP_DIMENSIONS,'unknown'],
-    description:'按原话判定关系维度。明确亲属身份用 role，人际界限用 boundary。'},
+    description:language === 'en' ? 'Identify the dimension from the evidence. Use role for explicit kinship and boundary for an interpersonal limit.' : '按原话判定关系维度。明确亲属身份用 role，人际界限用 boundary。'},
     direction:choices('holder_to_counterpart counterpart_to_holder mutual_claim about_pair unknown'),
     roleCode: { type: 'string', enum: ['', ...[...KINSHIP_ROLE_ALIASES.keys()].map(role => role.replaceAll(' ', '_'))],
-      description: '对端本人担任的明确亲属角色。其他陈述填空字符串。' },
-    namingType: choices('none counterpart_name same_person'),
+      description: language === 'en' ? 'The explicit kinship role of the counterpart. Use an empty string for other statements.' : '对端本人担任的明确亲属角色。其他陈述填空字符串。' },
+    namingType: { ...choices('none counterpart_name same_person'), description: language === 'en'
+      ? 'For relationType naming, use counterpart_name for a stated name or same_person for an explicit identity link. Use none otherwise.'
+      : 'relationType 为 naming 时，陈述对端姓名用 counterpart_name，明确两人编号指向同一人用 same_person。其他用 none。' },
     samePerson: array(object({ person: string, sourceId: string,
       anchors: array(object({ person: string, quote: string })) })),
     duration},
@@ -57,7 +52,7 @@ const extensions={
     pattern:choices('one_off repeated_claim stable_claim not_applicable unknown')},
   self_concept:{conceptType:choices('self_description role_identity narrative_theme personal_standard self_efficacy other unknown'),
     expression:choices('stable_self_definition reflective_reinterpretation unknown')},
-};
+});
 const link=object({
   from:string,to:string,
   relation:choices('equivalent supports complements adds_value narrows broadens conflicts replaces unrelated unknown'),
@@ -67,15 +62,24 @@ const formation=array(object({
   level:choices('selection_tendency situational_tolerance stable_preference no_conclusion'),
   supportIds:array(string),oppositionIds:array(string),reason:string,
 }));
-const observations=Object.fromEntries(MEMORY_STATE_FAMILIES.map(family=>{
-  const fields={...common,...extensions[family]};
-  const optional = family === 'identity' ? ['duration'] : family === 'relationship' ? ['roleCode', 'namingType', 'samePerson'] : [];
-  return [family,object(fields,Object.keys(fields).filter(key => !optional.includes(key)))];
-}));
-const schemas=Object.fromEntries(Object.entries(observations).map(([family,observation])=>[family,{description:'Suzu state judgment lane '+family,...object({
-  results:array(object({taskId:string,matchRef:string,observations:array(observation),links:array(link),
-    ...(family==='preference'?{formation}:{})})),
-})}]));
+
+export const GENERAL_STATE_JUDGMENT_LANE = 'general';
+const specialistFamilies = new Set(['identity', 'preference', 'relationship']);
+const generalFamilies = MEMORY_STATE_FAMILIES.filter(family => !specialistFamilies.has(family));
+export const isGeneralStateJudgmentFamily = family => generalFamilies.includes(family);
+
+function schemasFor(language) {
+  const familyFields = extensions(language);
+  return Object.fromEntries(MEMORY_STATE_FAMILIES.map(family => {
+    const fields = { ...common, ...familyFields[family] };
+    const optional = family === 'identity' ? ['duration'] : family === 'relationship' ? ['roleCode', 'namingType', 'samePerson'] : [];
+    const observation = object(fields, Object.keys(fields).filter(key => !optional.includes(key)));
+    return [family, { description: 'Suzu state judgment lane ' + family, ...object({
+      results: array(object({ taskId: string, matchRef: string, observations: array(observation), links: array(link),
+        ...(family === 'preference' ? { formation } : {}) })),
+    }) }];
+  }));
+}
 
 const freeze = value => {
   for (const child of Object.values(value)) if (child && typeof child === 'object' && !Object.isFrozen(child)) freeze(child);
@@ -83,7 +87,34 @@ const freeze = value => {
 };
 
 export const STATE_JUDGMENT_SCHEMA_NAME = 'memory-state-judgment-v1';
-export const STATE_JUDGMENT_SCHEMAS = freeze(schemas);
+export const STATE_JUDGMENT_SCHEMAS = freeze(schemasFor('zh'));
+const englishSchemas = freeze(schemasFor('en'));
+const generalFields = {};
+const generalExtensions = extensions('zh');
+for (const family of generalFamilies) {
+  for (const [field, schema] of Object.entries(generalExtensions[family] ?? {})) {
+    const previous = generalFields[field];
+    generalFields[field] = previous
+      ? { ...schema, enum: [...new Set([...previous.enum, ...schema.enum])] }
+      : schema;
+  }
+}
+// The fixed wire schema lists the available fields once. The per-task parser
+// below enforces the required fields and enum subsets of the declared family.
+const generalSchema = freeze({
+  description: 'Suzu state judgment lane general',
+  ...object({ results: array(object({
+    taskId: string, family: { type: 'string', enum: generalFamilies }, matchRef: string,
+    observations: array(object({ ...common, ...generalFields }, Object.keys(common))), links: array(link),
+  })) }),
+});
+const generalResultSchemas = freeze(Object.fromEntries(generalFamilies.map(family => {
+  const { properties } = STATE_JUDGMENT_SCHEMAS[family].properties.results.items;
+  return [family, object({ ...properties, family: { type: 'string', enum: [family] } })];
+})));
+
+export const stateJudgmentSchema = (family, language) => family === GENERAL_STATE_JUDGMENT_LANE ? generalSchema
+  : (language === 'en' ? englishSchemas : STATE_JUDGMENT_SCHEMAS)[family];
 
 function conforms(value, schema) {
   if (schema.enum) return schema.enum.includes(value);
@@ -99,19 +130,38 @@ function conforms(value, schema) {
   return typeof value === schema.type;
 }
 
-export function readStateJudgmentResults(stateFamily, output, taskIds) {
-  const schema = STATE_JUDGMENT_SCHEMAS[stateFamily]?.properties.results.items;
+export function readStateJudgmentResults(stateFamily, output, tasks) {
+  return inspectStateJudgmentResults(stateFamily, output, tasks).results;
+}
+
+export const hasStateJudgmentResults = output => output != null && typeof output === 'object'
+  && !Array.isArray(output) && Array.isArray(output.results);
+export const STATE_JUDGMENT_CONTAINER_FAILURE = 'malformed-results-container';
+
+export function inspectStateJudgmentResults(stateFamily, output, tasks) {
+  const general = stateFamily === GENERAL_STATE_JUDGMENT_LANE;
+  const schema = stateJudgmentSchema(stateFamily)?.properties.results.items;
   if (!schema) throw new Error('Unknown state judgment family.');
-  const allowed = new Set(taskIds);
+  const allowed = new Map(general ? tasks.map(({ taskId, family }) => [taskId, generalResultSchemas[family]])
+    : tasks.map(taskId => [taskId, schema]));
   const results = new Map();
-  const invalid = new Set();
-  if (output && Array.isArray(output.results)) for (const result of output.results) {
+  const validTaskIds = [], missingTaskIds = [], invalidTaskIds = [], duplicateTaskIds = [];
+  const malformedContainer = !hasStateJudgmentResults(output);
+  const seen = new Map(), duplicates = new Set();
+  if (!malformedContainer) for (const result of output.results) {
     const taskId = result?.taskId;
     if (!allowed.has(taskId)) continue;
-    if (results.has(taskId) || invalid.has(taskId) || !conforms(result, schema)) {
-      invalid.add(taskId);
-      results.delete(taskId);
-    } else results.set(taskId, result);
+    if (seen.has(taskId)) duplicates.add(taskId);
+    else seen.set(taskId, result);
   }
-  return results;
+  if (!malformedContainer) for (const [taskId, expected] of allowed) {
+    if (duplicates.has(taskId)) duplicateTaskIds.push(taskId);
+    else if (!seen.has(taskId)) missingTaskIds.push(taskId);
+    else if (!expected || !conforms(seen.get(taskId), expected)) invalidTaskIds.push(taskId);
+    else {
+      results.set(taskId, seen.get(taskId));
+      validTaskIds.push(taskId);
+    }
+  }
+  return { results, malformedContainer, validTaskIds, missingTaskIds, invalidTaskIds, duplicateTaskIds };
 }
