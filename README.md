@@ -84,7 +84,7 @@
 | 基准 | 评测范围 | 答对 / 总题数 | 准确率 |
 | --- | --- | ---: | ---: |
 | [LoCoMo（勘误版）](https://github.com/eryucheng/suzu-memory/blob/main/benchmarks/locomo/README.md) | 10 组英文长对话，类别 1–4 | 1,425 / 1,540 | **92.53%** |
-| 大肥鱼 v1（`natural-timegrid-20261101-v2`） | 6 个人设中文长对话 | 689 / 714 | **96.50%** |
+| [大肥鱼 v1](https://github.com/Ornn8/chat-memory-benchmark)（`natural-timegrid-20261101-v2`） | 6 个人设中文长对话 | 689 / 714 | **96.50%** |
 
 - **LoCoMo（勘误版）分类准确率**：单跳 **96.20%**（809 / 841）、时间 **94.70%**（304 / 321）、多跳 **85.46%**（241 / 282）、开放域 **73.96%**（71 / 96）。模型使用 `deepseek-v4-flash`（关闭思考，温度 0）通过 `suzu_memory_search` 按需检索作答，类别 5 不计分。
 - **大肥鱼 v1 逐人设成绩**：
