@@ -1,6 +1,6 @@
 {
   "name": "dsh-suzu-memory",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Suzu Memory integration for DeepSeek Harness sessions",
   "type": "module",
   "license": "Apache-2.0",
@@ -33,11 +33,13 @@
     "suzu-memory-benchmark": "./src/benchmark-cli.mjs"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.3.0-rc.1"
   },
   "workspaces": [
-    "vendor/suzu-memory/packages/*"
+    "vendor/suzu-memory/packages/*",
+    "!vendor/suzu-memory/packages/core",
+    "adapters/core"
   ],
   "files": [
     "src",
@@ -55,6 +57,8 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
@@ -63,7 +67,8 @@
     }
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs test/integration/*.test.mjs vendor/suzu-memory/packages/*/test/calendar-time.test.mjs vendor/suzu-memory/packages/core/test/search-index.test.mjs vendor/suzu-memory/packages/core/test/embedding-cache.test.mjs vendor/suzu-memory/packages/core/test/schema-upgrade.test.mjs vendor/suzu-memory/packages/retriever/test/temporal-*.test.mjs vendor/suzu-memory/packages/retriever/test/retrieval-performance.test.mjs vendor/suzu-memory/packages/service/test/event-source-contracts.test.mjs vendor/suzu-memory/packages/service/test/agent-memory-extraction.test.mjs vendor/suzu-memory/packages/service/test/state-analysis-lease-recovery.test.mjs vendor/suzu-memory/packages/ingestion/test/reply-chunks.test.mjs vendor/suzu-memory/packages/analysis/test/state-analysis-request-service.test.mjs vendor/suzu-memory/packages/analysis/test/state-analysis-queue.test.mjs vendor/suzu-memory/packages/core/test/state-evidence-ledger.test.mjs vendor/suzu-memory/packages/providers/test/openai-compatible-generator.test.mjs vendor/suzu-memory/packages/maintenance/test/event-continuity.test.mjs vendor/suzu-memory/packages/retriever/test/relevance-selection.test.mjs vendor/suzu-memory/packages/retriever/test/short-keyword-recall.test.mjs vendor/suzu-memory/packages/ingestion/test/ingestion.test.mjs vendor/suzu-memory/packages/core/test/structure-scope.test.mjs vendor/suzu-memory/packages/service/test/search-session.test.mjs vendor/suzu-memory/packages/maintenance/test/structure-batching.test.mjs vendor/suzu-memory/packages/structurer/test/memory-structurer.test.mjs vendor/suzu-memory/packages/evaluation/test/benchmark.test.mjs vendor/suzu-memory/packages/evaluation/test/benchmark-support.test.mjs",
+    "test": "node --test test/*.test.mjs test/integration/*.test.mjs vendor/suzu-memory/packages/*/test/calendar-time.test.mjs vendor/suzu-memory/packages/core/test/search-index.test.mjs vendor/suzu-memory/packages/core/test/embedding-cache.test.mjs vendor/suzu-memory/packages/core/test/schema-upgrade.test.mjs vendor/suzu-memory/packages/core/test/person-schema-migration.test.mjs vendor/suzu-memory/packages/host-adapter/test/memory-evidence.test.mjs vendor/suzu-memory/packages/embedding-indexer/test/memory-embedding-indexer.test.mjs vendor/suzu-memory/packages/retriever/test/evidence-folding.test.mjs vendor/suzu-memory/packages/retriever/test/person-retrieval.test.mjs vendor/suzu-memory/packages/retriever/test/temporal-*.test.mjs vendor/suzu-memory/packages/retriever/test/retrieval-performance.test.mjs vendor/suzu-memory/packages/service/test/event-source-contracts.test.mjs vendor/suzu-memory/packages/service/test/agent-memory-extraction*.test.mjs vendor/suzu-memory/packages/service/test/state-analysis-lease-recovery.test.mjs vendor/suzu-memory/packages/ingestion/test/reply-chunks.test.mjs vendor/suzu-memory/packages/analysis/test/state-analysis-request-service.test.mjs vendor/suzu-memory/packages/analysis/test/state-analysis-queue.test.mjs vendor/suzu-memory/packages/core/test/state-evidence-ledger.test.mjs vendor/suzu-memory/packages/providers/test/openai-compatible-generator.test.mjs vendor/suzu-memory/packages/maintenance/test/event-continuity.test.mjs vendor/suzu-memory/packages/maintenance/test/event-continuity-repair.test.mjs vendor/suzu-memory/packages/retriever/test/relevance-selection.test.mjs vendor/suzu-memory/packages/retriever/test/short-keyword-recall.test.mjs vendor/suzu-memory/packages/ingestion/test/ingestion.test.mjs vendor/suzu-memory/packages/core/test/structure-scope.test.mjs vendor/suzu-memory/packages/service/test/search-session.test.mjs vendor/suzu-memory/packages/maintenance/test/structure-batching.test.mjs vendor/suzu-memory/packages/maintenance/test/structure-batching-recovery.test.mjs vendor/suzu-memory/packages/structurer/test/memory-structurer*.test.mjs vendor/suzu-memory/packages/evaluation/test/benchmark.test.mjs vendor/suzu-memory/packages/evaluation/test/benchmark-support.test.mjs",
+    "pretest": "node scripts/ensure-test-dependencies.mjs",
     "check": "node scripts/check.mjs",
     "test:integration": "node --test test/integration/*.test.mjs",
     "test:ui": "node --test test/browser/*.test.mjs"
@@ -76,26 +81,30 @@
     "@suzu-memory/host-adapter": "0.1.0",
     "@suzu-memory/ingestion": "0.1.0",
     "@suzu-memory/providers": "0.1.0",
+    "@suzu-memory/retriever": "0.1.0",
     "@suzu-memory/server": "0.1.0",
     "@suzu-memory/service": "0.1.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-atomic-write": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-commands": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-session": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2 <0.3.0-0",
-    "@deepseek-ai/schemastery": "3.18.5"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-atomic-write": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-commands": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.20.0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-agent": "0.2.1-rc.3",
-    "@deepseek-ai/dsh-agent-loop": "0.2.1-rc.3",
-    "@deepseek-ai/dsh-compaction-basic": "0.2.1-rc.3",
-    "@deepseek-ai/dsh-session-projection": "0.2.1-rc.3",
-    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.3",
-    "@deepseek-ai/dsh-token-meter": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-agent-loop": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-agent-loop-testkit": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-compaction-basic": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-token-meter": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tool-registry-native": "0.3.0-rc.1",
     "esbuild": "0.27.0",
     "playwright-core": "1.61.1",
     "react": "19.2.8",
@@ -119,6 +128,7 @@
     "@suzu-memory/service",
     "@suzu-memory/structurer",
     "@suzu-memory/usage-ledger",
-    "@suzu-memory/visualization"
+    "@suzu-memory/visualization",
+    "@suzu-memory/upstream-core"
   ]
 }

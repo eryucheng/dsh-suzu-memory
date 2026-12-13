@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import test from 'node:test';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -70,9 +69,8 @@ test('unload cancels a pending prompt writer and drains its acquisition before r
 
 async function loopHost(t, script, overrides = {}) {
   const result = await host(t, script);
-  await result.ctx.plugin(SessionProjectionRegistry);
   await result.ctx.plugin(AgentRegistry);
-  await result.ctx.plugin(AgentLoop, { agents: [] });
+  await result.ctx.plugin(AgentLoop, {});
   await result.ctx.plugin(TokenMeter);
   const fiber = result.ctx.plugin(plugin, config(overrides));
   await fiber;
@@ -88,6 +86,7 @@ async function say(agent, text) {
 
 test('saved persona replaces native persona slots only in its conversation and updates the next request', async t => {
   const { ctx, adapter, create, fiber } = await loopHost(t, () => textChunks('收到。'));
+  const latestSystem = () => adapter.calls.at(-1).messages.findLast(message => message.role === 'system').content.map(block => block.text).join('\n');
   const first = await create('persona-chat');
   const second = await create('persona-work');
   first.agent.ctx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: 0, text: '原会话人设' });
@@ -96,16 +95,16 @@ test('saved persona replaces native persona slots only in its conversation and u
   const saved = await ctx.commands.execute(first.agent, '/suzu-memory-save-prompts ' + JSON.stringify({ value, revision: 0 }), [], new AbortController().signal);
   assert.equal(JSON.parse(saved.result.text).saved, true);
   await say(first.agent, '你好');
-  assert.match(adapter.calls.at(-1).messages[0].content[0].text, /你是铃，喜欢用 \{\{铃声\}\} 打招呼/);
-  assert.ok(!adapter.calls.at(-1).messages[0].content[0].text.includes('原会话人设'));
+  assert.match(latestSystem(), /你是铃，喜欢用 \{\{铃声\}\} 打招呼/);
+  assert.ok(!latestSystem().includes('原会话人设'));
   await say(second.agent, '帮我处理工作');
   assert.ok(!JSON.stringify(adapter.calls.at(-1)).includes('铃声'));
   const read = await ctx.commands.execute(first.agent, '/suzu-memory-prompts', [], new AbortController().signal);
   assert.equal(JSON.parse(read.result.text).value.persona, value.persona);
   await ctx.suzuMemorySettings.save(first.agent.id, preferences(), 1);
   await say(first.agent, '继续');
-  assert.ok(!adapter.calls.at(-1).messages[0].content[0].text.includes('铃声'));
-  assert.match(adapter.calls.at(-1).messages[0].content[0].text, /原会话人设/);
+  assert.ok(!latestSystem().includes('铃声'));
+  assert.match(latestSystem(), /原会话人设/);
   assert.ok(adapter.calls.at(-1).tools.some(tool => tool.name === 'suzu_memory_search'));
   await fiber.dispose();
   await say(second.agent, '插件卸载后继续');
@@ -167,8 +166,9 @@ test('unchanged conversations retain the original DSH compaction instruction', a
   const { ctx, adapter, create } = await loopHost(t, () => textChunks('checkpoint'));
   await ctx.plugin(BasicCompactionEngine, { auto: false });
   const handle = await create('compact-native');
+  const reference = await ctx.suzuMemorySettings.nativeView(handle.agent, new AbortController().signal);
   await ctx.compaction.summarize({ messages: [] }, handle.agent);
-  assert.match(adapter.calls.at(-1).messages.at(-1).content[0].text, /AI coding assistant/);
+  assert.equal(adapter.calls.at(-1).messages.at(-1).content[0].text.trim(), reference.compaction);
   await handle.dispose();
 });
 

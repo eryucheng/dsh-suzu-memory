@@ -1,9 +1,13 @@
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { Context } from '@deepseek-ai/cordis';
 import LlmRuntime, { LlmAdapter, createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm';
-import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { createDetachedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit';
+import Projection from '@deepseek-ai/dsh-session-projection';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import Commands from '@deepseek-ai/dsh-commands';
@@ -52,8 +56,11 @@ export async function host(t, script = () => textChunks('{"memories":[]}')) {
   t.after(() => ctx.fiber.dispose());
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(SessionStore);
+  await ctx.plugin(MemorySessionDataService);
+  await ctx.plugin(Projection);
   await ctx.plugin(SystemPrompt);
   await ctx.plugin(ToolRuntime);
+  await ctx.plugin(NativeToolRegistry);
   await ctx.plugin(Commands);
   const adapter = new ScriptAdapter(script);
   ctx.llm.registerAdapter(['test'], adapter);
@@ -64,8 +71,8 @@ export function config(overrides = {}) {
   return resolveConfig({ dataRoot: temporary(), automaticMaintenance: false, ...overrides });
 }
 
-export function session(id = randomUUID()) {
-  const value = Session.create(SessionId(id));
+export async function session(ctx, id = randomUUID()) {
+  const value = await createDetachedSession(ctx, { id: SessionId(id) });
   value.append('request/header', { reason: 'initial', header: { config: { provider: 'test', model: 'deepseek-test' } } });
   return value;
 }
@@ -84,4 +91,10 @@ export function eventCandidate(content = 'User 今天去了灯塔博物馆。') 
     actors: [{ role: 'experiencer', person: { name: 'User' }, confidence: 1 }],
     reality: 'real', evidenceMode: 'explicit', temporalState: 'historical', revisionAction: 'add', time: null,
     confidence: 0.95, importance: 0.75, sourceRefs: ['M0001'] };
+}
+
+export async function executeTool(ctx, { callId, name, arguments: args, agent, signal }) {
+  const { results } = await ctx.tools.execute({ agent, signal,
+    calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] });
+  return results[0].result;
 }

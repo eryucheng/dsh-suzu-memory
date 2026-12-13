@@ -5,7 +5,6 @@ import net from 'node:net';
 import test from 'node:test';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { dateKeyInTimeZone, resolveCalendarArguments } from '@suzu-memory/core';
@@ -13,13 +12,12 @@ import { createMemoryService } from '@suzu-memory/service';
 import * as plugin from '../../src/index.mjs';
 import { sessionMemoryId } from '../../src/events.mjs';
 import { DshMemoryRuntime } from '../../src/runtime.mjs';
-import { host, config, textChunks, eventCandidate, enableConversation } from '../helpers.mjs';
+import { executeTool, host, config, textChunks, eventCandidate, enableConversation } from '../helpers.mjs';
 
 test('a memory storage failure warns while DSH still creates and chats in the session', async t => {
   const { ctx } = await host(t, () => textChunks('正常回复。'));
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   const warnings = [];
   t.mock.method(DshMemoryRuntime.prototype, 'report', error => warnings.push(error));
   const settings = config({ consoleEnabled: false });
@@ -61,9 +59,8 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
     }
     return textChunks('我记得灯塔博物馆。');
   });
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   const settings = config();
   const fiber = ctx.plugin(plugin, settings);
   await fiber;
@@ -99,13 +96,13 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
   assert.deepEqual(subsequent.messages.slice(0, prior.messages.length), prior.messages);
   assert.ok(!JSON.stringify(subsequent.messages).includes('consoleUrl'));
   assert.ok(!JSON.stringify(subsequent.messages).includes('suzu-memory-maintain'));
-  const invalidTime = await ctx.tools.execute({ callId: ToolCallId('invalid-time'), name: 'suzu_memory_search',
+  const invalidTime = await executeTool(ctx, { callId: ToolCallId('invalid-time'), name: 'suzu_memory_search',
     arguments: { query: '灯塔博物馆', date: '昨天' }, agent, signal: new AbortController().signal });
   assert.equal(invalidTime.isError, true);
   assert.match(invalidTime.error.message, /日期/);
   await handle.dispose();
   await fiber.dispose();
-  const missing = await ctx.tools.execute({ callId: ToolCallId('after-dispose'), name: 'suzu_memory_search', arguments: { query: 'museum' }, signal: new AbortController().signal });
+  const missing = await executeTool(ctx, { callId: ToolCallId('after-dispose'), name: 'suzu_memory_search', arguments: { query: 'museum' }, signal: new AbortController().signal });
   assert.equal(missing.isError, true);
   const server = net.createServer();
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(Number(url.port), '127.0.0.1', resolve); });
@@ -115,9 +112,8 @@ test('the installed DSH services run conversation, maintenance, recall, and plug
 test('normal DSH short conversations make no analysis calls until explicit maintenance', async t => {
   const { ctx, adapter } = await host(t, options => options.system?.includes('JSON Schema')
     ? textChunks('{"memories":[]}') : textChunks('收到。'));
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   await ctx.plugin(plugin, config({ automaticMaintenance: true }));
   const handle = await ctx.agentLoop.createAgent(ctx, { sessionId: SessionId('automatic-maintenance'), agentOptions: { provider: 'test', model: 'deepseek-test' } });
   await enableConversation(ctx, handle.agent);
@@ -133,9 +129,8 @@ test('normal DSH short conversations make no analysis calls until explicit maint
 test('successive memory tools use live embedding settings without replacing their recall session', async t => {
   const { ctx } = await host(t, options => options.system?.includes('JSON Schema')
     ? textChunks(JSON.stringify({ memories: [eventCandidate()] })) : textChunks('好的。'));
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   let embedding = { baseUrl: 'https://embedding.invalid/v1', model: 'fixture-a', dimensions: 2, apiKey: 'fixture-key' };
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
@@ -163,7 +158,7 @@ test('successive memory tools use live embedding settings without replacing thei
   requests.length = 0;
   let sequence = 0;
   const search = async () => {
-    const result = await ctx.tools.execute({ callId: ToolCallId(`live-query-${++sequence}`), name: 'suzu_memory_search',
+    const result = await executeTool(ctx, { callId: ToolCallId(`live-query-${++sequence}`), name: 'suzu_memory_search',
       arguments: { query: 'museum ' + sequence }, agent: handle.agent, signal: new AbortController().signal });
     assert.equal(result.isError, false, JSON.stringify(result));
   };
@@ -186,9 +181,8 @@ test('complete DSH turns schedule length batches while idle notifications do no 
   });
   const { ctx, adapter } = await host(t, options => options.system?.includes('JSON Schema')
     ? textChunks('{"memories":[]}') : textChunks('回复'.padEnd(100, '乙')));
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   ctx.on('agent/turn-stopping', async ({ turn }) => { if (turn === 3) { reached(); await gate; } });
   const settings = config({ automaticMaintenance: true, archiveBatchCharacters: 1000, consoleEnabled: false });
   const fiber = ctx.plugin(plugin, settings);

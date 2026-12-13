@@ -3,7 +3,6 @@ import z from '@deepseek-ai/schemastery';
 import test from 'node:test';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import Projection from '@deepseek-ai/dsh-session-projection';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
 import { createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm';
@@ -37,7 +36,7 @@ test('peak hours save dialogue locally and the next allowed window drains the de
   const runtime=new DshMemoryRuntime(ctx,config({automaticMaintenance:true}), () => true);t.after(()=>runtime.close());
   let allowed=false;
   t.mock.method(runtime,'window',()=>({enabled:true,automatic:true,offPeakOnly:true,allowed}));
-  const value=session();user(value,'昨天我去过灯塔博物馆。');assistant(value,'记住了。');
+  const value=await session(ctx);user(value,'昨天我去过灯塔博物馆。');assistant(value,'记住了。');
   runtime.scheduleArchive(value,{flush:true});
   const entry=runtime.sessions.get(value.id);
   assert.equal(entry.deferred,true);assert.equal(adapter.calls.length,0);
@@ -60,7 +59,7 @@ test('a window closing aborts automatic processing and resumes without quarantin
   const runtime=new DshMemoryRuntime(ctx,config({automaticMaintenance:true,
     embedding:{baseUrl:'https://embedding.invalid/v1',model:'test-vector',dimensions:2,apiKey:'fixture-key'}}), () => true);t.after(()=>runtime.close());
   let allowed=true;t.mock.method(runtime,'window',()=>({enabled:true,automatic:true,offPeakOnly:true,allowed}));
-  const value=session();user(value,'约好下周日去看展览。');assistant(value,'好的。');
+  const value=await session(ctx);user(value,'约好下周日去看展览。');assistant(value,'好的。');
   const work=runtime.maintain(value,{force:true,automatic:true});await start;
   allowed=false;runtime.tick();
   const recalled=await runtime.sessions.get(value.id).memory.providers.embedding('recall during peak');
@@ -76,7 +75,7 @@ test('a window closing aborts automatic processing and resumes without quarantin
 test('explicit processing remains available outside automatic windows', async t => {
   const {ctx,adapter}=await host(t);const runtime=new DshMemoryRuntime(ctx,config(), () => true);t.after(()=>runtime.close());
   t.mock.method(runtime,'window',()=>({enabled:true,automatic:true,offPeakOnly:true,allowed:false}));
-  const value=session();user(value,'上周去看了海。');assistant(value,'听起来不错。');
+  const value=await session(ctx);user(value,'上周去看了海。');assistant(value,'听起来不错。');
   await runtime.maintain(value,{force:true});assert.ok(adapter.calls.length>0);
 });
 
@@ -93,7 +92,7 @@ test('process now joins active automatic work and continues across the window bo
   t.after(() => runtime.close());
   let allowed = true;
   t.mock.method(runtime, 'window', () => ({ enabled: true, automatic: true, offPeakOnly: true, allowed }));
-  const value = session(); user(value, '周末准备去看新展。'); assistant(value, '周末见。');
+  const value = await session(ctx); user(value, '周末准备去看新展。'); assistant(value, '周末见。');
   const automatic = runtime.maintain(value, { force: true, automatic: true });
   await start;
   const memory = runtime.sessions.get(value.id).memory;
@@ -110,7 +109,7 @@ test('process now joins active automatic work and continues across the window bo
 
 test('session opt-in scopes the tool and the master switch restores native prompts', async t => {
   const {ctx,adapter}=await host(t);let enabled=true;
-  await ctx.plugin(Projection);await ctx.plugin(AgentRegistry);await ctx.plugin(AgentLoop,{agents:[]});
+  await ctx.plugin(AgentRegistry);await ctx.plugin(AgentLoop, {});
   await ctx.plugin({inject:plugin.inject,apply(child){plugin.apply(child,{...config(),enabled:{get:()=>enabled}});}});
   const first=await ctx.agentLoop.createAgent(ctx,{sessionId:SessionId('switch-chat'),agentOptions:{provider:'test',model:'deepseek-test'}});
   const second=await ctx.agentLoop.createAgent(ctx,{sessionId:SessionId('switch-work'),agentOptions:{provider:'test',model:'deepseek-test'}});
@@ -118,21 +117,21 @@ test('session opt-in scopes the tool and the master switch restores native promp
   const agent=first.agent;
   agent.ctx.systemPrompt.section({name:PERSONA_PREFIX_SECTION,order:0,text:'Original persona'});
   const assembly=()=>agent.ctx.systemPrompt.assemble({agent,scope:agent}).then(renderPrompt);
-  assert.equal(agent.ctx.tools.schemas(agent).some(tool=>tool.name==='suzu_memory_search'),false);
+  assert.equal(agent.ctx.tools.getAll(agent).some(tool=>tool.name==='suzu_memory_search'),false);
   await ctx.suzuMemorySettings.save(agent.id,{memoryEnabled:true,personaMode:'custom',persona:'Custom persona',compactionMode:'dsh',compactionPrompt:''},0);
   assert.match(await assembly(),/Custom persona/);
-  assert.ok(agent.ctx.tools.schemas(agent).some(tool=>tool.name==='suzu_memory_search'));
-  assert.ok(!second.agent.ctx.tools.schemas(second.agent).some(tool=>tool.name==='suzu_memory_search'));
-  assert.ok(!ctx.tools.schemas().some(tool=>tool.name==='suzu_memory_search'));
+  assert.ok(agent.ctx.tools.getAll(agent).some(tool=>tool.name==='suzu_memory_search'));
+  assert.ok(!second.agent.ctx.tools.getAll(second.agent).some(tool=>tool.name==='suzu_memory_search'));
+  assert.ok(!ctx.tools.getAll().some(tool=>tool.name==='suzu_memory_search'));
   enabled=false;ctx.emit('loader/volatile-update');
-  assert.ok(!agent.ctx.tools.schemas(agent).some(tool=>tool.name==='suzu_memory_search'));
+  assert.ok(!agent.ctx.tools.getAll(agent).some(tool=>tool.name==='suzu_memory_search'));
   assert.match(await assembly(),/Original persona/);
   const pausedStatus=JSON.parse((await ctx.commands.execute(agent,'/suzu-memory-status',[],new AbortController().signal)).result.text);
   assert.equal(pausedStatus.enabled,false);
   assert.equal((await consoleClient(pausedStatus.consoleUrl).review()).status,200);
   assert.equal(adapter.calls.length,0);
   enabled=true;ctx.emit('loader/volatile-update');
-  assert.ok(agent.ctx.tools.schemas(agent).some(tool=>tool.name==='suzu_memory_search'));
+  assert.ok(agent.ctx.tools.getAll(agent).some(tool=>tool.name==='suzu_memory_search'));
 });
 
 test('settings schema survives repeated host projection and browser rehydration', () => {
@@ -154,7 +153,7 @@ test('disabling one conversation aborts its work and re-enabling retains all pen
     return textChunks('{"memories":[]}');
   });
   const runtime=new DshMemoryRuntime(ctx,config(),()=>active);t.after(()=>runtime.close());
-  const value=session();user(value,'上周去了海边。');assistant(value,'记住了。');
+  const value=await session(ctx);user(value,'上周去了海边。');assistant(value,'记住了。');
   const work=runtime.maintain(value,{force:true});await start;
   active=false;await runtime.refreshSession(value.id);assert.equal((await work).status,'paused');
   const count=adapter.calls.length;user(value,'关闭期间的新对话。',2);assistant(value,'新的回复。',2);runtime.observe(value);runtime.tick();
@@ -166,7 +165,7 @@ test('disabling one conversation aborts its work and re-enabling retains all pen
 
 async function loop(t, script, overrides={}, enabled=true) {
   const result=await host(t,script);
-  await result.ctx.plugin(Projection);await result.ctx.plugin(AgentRegistry);await result.ctx.plugin(AgentLoop,{agents:[]});await result.ctx.plugin(TokenMeter);
+  await result.ctx.plugin(AgentRegistry);await result.ctx.plugin(AgentLoop, {});await result.ctx.plugin(TokenMeter);
   await result.ctx.plugin(plugin,config(overrides));
   const handle=await result.ctx.agentLoop.createAgent(result.ctx,{sessionId:SessionId('batched-'+t.name),agentOptions:{provider:'test',model:'deepseek-test'}});
   t.after(()=>handle.dispose());if(enabled)await enableConversation(result.ctx,handle.agent);return {...result,handle,agent:handle.agent};
@@ -378,7 +377,7 @@ test('native prompt viewing exposes actual scoped text without applying the save
   await ctx.suzuMemorySettings.save(agent.session.id,{personaMode:'custom',persona:'Replacement persona',compactionMode:'dsh',compactionPrompt:''},ctx.suzuMemorySettings.read(agent.id).revision);
   const native=await ctx.suzuMemorySettings.nativeView(agent);
   assert.match(native.persona,/Original scoped persona/);assert.ok(!native.persona.includes('Replacement persona'));
-  assert.match(native.compaction,/Primary Request and Intent/);
+  assert.match(native.compaction,/CONTEXT CHECKPOINT COMPACTION/);
   const read=await ctx.commands.execute(agent,'/suzu-memory-prompts',[],new AbortController().signal);
   assert.equal(JSON.parse(read.result.text).native.persona,native.persona);
 });
@@ -420,7 +419,7 @@ test('graph and review share one page and HTTP data stays scoped to its conversa
 test('paused libraries reopen after restart without importing conversation history or calling models', async t => {
   const {ctx,adapter}=await host(t,()=>textChunks(JSON.stringify({memories:[eventCandidate()]})));
   const settings=config();
-  const value=session();user(value,'今天去了灯塔博物馆。');assistant(value,'记下了。');
+  const value=await session(ctx);user(value,'今天去了灯塔博物馆。');assistant(value,'记下了。');
   const active=new DshMemoryRuntime(ctx,settings,()=>true);
   const {entry}=active.consume(value);
   await entry.memory.processPendingEvents({generator:entry.generator,runMaintenance:false});

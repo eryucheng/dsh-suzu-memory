@@ -53,6 +53,7 @@ export const Config = z.object({
     enabled: z.boolean().default(true),
     baseUrl: z.string().pattern(/^https?:\/\/\S+$/u).required(),
     model: z.string().pattern(/\S/u).required(),
+    modelAliases: z.array(z.string().pattern(/\S/u)).default([]),
     apiKey: z.string().role('secret'),
     apiKeyEnv: z.string(),
     dimensions: z.number().step(1).min(1),

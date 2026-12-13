@@ -36,7 +36,7 @@ test('budget exhaustion does not quarantine input, and raising the allowance res
   const settings = config({ dailyRequestLimit: 1 });
   const runtime = new DshMemoryRuntime(ctx, settings, () => true); t.after(() => runtime.close());
   await runtime.budget.reserve();
-  const value = session(); user(value, 'A saved conversation about a museum.'); assistant(value, 'I remember.');
+  const value = await session(ctx); user(value, 'A saved conversation about a museum.'); assistant(value, 'I remember.');
   const result = await runtime.maintain(value, { force: true });
   assert.equal(result.status, 'budget-exhausted');
   assert.equal(adapter.calls.length, 0);
@@ -48,6 +48,30 @@ test('budget exhaustion does not quarantine input, and raising the allowance res
   await runtime.maintain(value, { force: true });
   assert.ok(adapter.calls.length > 0);
   assert.equal(entry.pendingEvents, 0);
+});
+
+test('embedding sync keeps the requested model identity for a declared response alias only', async t => {
+  const { ctx } = await host(t);
+  let label = 'channel';
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, 'stable');
+    return Response.json({ model: label, data: [{ index: 0, embedding: [1, 0] }] });
+  });
+  const runtime = new DshMemoryRuntime(ctx, config({ embedding: {
+    baseUrl: 'https://embedding.invalid/v1', model: 'stable', modelAliases: ['channel'], dimensions: 2, apiKey: 'fixture-key',
+  } }), () => true);
+  t.after(() => runtime.close());
+  const { memory } = runtime.view(await session(ctx));
+  const agentId = memory.agentId;
+  const sync = async id => {
+    memory.withRepository(repository => repository.upsertMemory({ id, agentId, kind: 'event', layer: 'episodic', content: id }));
+    return memory.syncEmbeddings({ memoryIds: [id] });
+  };
+  assert.equal((await sync('museum')).added, 1);
+  label = 'different';
+  assert.equal((await sync('library')).failed, 1);
+  assert.equal(memory.withRepository(repository => repository.listEmbeddings(agentId, 'stable').length), 1);
 });
 
 test('wrapped embedding calls count once, including failures, and share the analysis allowance', async t => {
@@ -79,7 +103,7 @@ function rawRequest(url, headers) {
 test('every workspace data route requires a credential and refuses foreign origins and rebound hosts', async t => {
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true); t.after(() => runtime.close());
-  const value = session(); user(value, 'Synthetic memory.');
+  const value = await session(ctx); user(value, 'Synthetic memory.');
   const { entry } = runtime.consume(value);
   const client = consoleClient(await runtime.consoleUrl(entry));
   for (const route of ['/memory/sessions', '/memory/sessions/' + client.libraryId,
@@ -94,7 +118,7 @@ test('every workspace data route requires a credential and refuses foreign origi
   const page = await fetch(client.url);
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'self'/);
   assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
-  const changed = consoleClient(await runtime.consoleUrl(runtime.view(session('other'))));
+  const changed = consoleClient(await runtime.consoleUrl(runtime.view(await session(ctx, 'other'))));
   assert.equal(changed.url.origin, client.url.origin);
   await fs.writeFile(runtime.budget.filename, '{broken');
   const damaged = await client.raw('/memory/sessions');
@@ -109,7 +133,7 @@ test('deleting a library stops work and removes originals, backups and settings 
   const preferences = new SessionSettings(ctx, options.dataRoot);
   const runtime = new DshMemoryRuntime(ctx, options, id => preferences.read(id).memoryEnabled, preferences);
   t.after(() => runtime.close());
-  const first = session('first'), second = session('second');
+  const first = await session(ctx, 'first'), second = await session(ctx, 'second');
   for (const value of [first, second]) {
     await preferences.setMemoryEnabled(value.id, true, 0);
     user(value, 'Synthetic memory for ' + value.id);
@@ -139,7 +163,7 @@ test('a deleted host conversation remains listed after restart without opening i
   const preferences = new SessionSettings(ctx, options.dataRoot);
   await preferences.setMemoryEnabled('removed-host-session', true, 0);
   const first = new DshMemoryRuntime(ctx, options, () => true, preferences);
-  const value = session('removed-host-session'); user(value, 'Synthetic orphan.'); first.consume(value);
+  const value = await session(ctx, 'removed-host-session'); user(value, 'Synthetic orphan.'); first.consume(value);
   await first.close();
   const reopened = new DshMemoryRuntime(ctx, options, () => false, preferences); t.after(() => reopened.close());
   const rows = await reopened.libraries();
@@ -157,7 +181,7 @@ test('a deleted host conversation remains listed after restart without opening i
 test('a disconnected data request is drained before deletion removes its database', async t => {
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true); t.after(() => runtime.close());
-  const value = session(); user(value, 'Synthetic in-flight memory.');
+  const value = await session(ctx); user(value, 'Synthetic in-flight memory.');
   const { entry } = runtime.consume(value);
   const client = consoleClient(await runtime.consoleUrl(entry));
   let started, release, blocking;
@@ -190,7 +214,7 @@ test('deleting during model work cancels it and retains the profile-wide allowan
   });
   const options = config(), preferences = new SessionSettings(ctx, options.dataRoot);
   const runtime = new DshMemoryRuntime(ctx, options, id => preferences.read(id).memoryEnabled, preferences); t.after(() => runtime.close());
-  const value = session('running-deletion'); await preferences.setMemoryEnabled(value.id, true, 0);
+  const value = await session(ctx, 'running-deletion'); await preferences.setMemoryEnabled(value.id, true, 0);
   user(value, 'Synthetic model input.'); assistant(value, 'Synthetic reply.');
   const work = runtime.maintain(value, { force: true }); await begun;
   const id = sessionMemoryId(value.id);
@@ -205,7 +229,7 @@ test('budget admission also cancels direct console processing before it records 
   const { ctx, adapter } = await host(t);
   const settings = config({ dailyRequestLimit: 1 });
   const runtime = new DshMemoryRuntime(ctx, settings, () => true); t.after(() => runtime.close());
-  const value = session(); user(value, 'Synthetic input awaiting processing.'); assistant(value, 'Synthetic reply.');
+  const value = await session(ctx); user(value, 'Synthetic input awaiting processing.'); assistant(value, 'Synthetic reply.');
   const { entry } = runtime.consume(value);
   await runtime.budget.reserve();
   const client = consoleClient(await runtime.consoleUrl(entry));

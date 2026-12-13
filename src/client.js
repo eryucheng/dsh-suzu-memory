@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
       pending: '有待整理的对话', ready: '暂无待整理对话', review: '打开记忆审核台',
       maintain: '立即整理', working: '正在处理…', failed: '操作未完成，请重试。',
       embedding: 'Embedding 向量模型', scope: '此配置用于本 DSH 配置下的各个会话，记忆数据仍各自保存。',
-      enabled: '启用向量检索', baseUrl: 'API 地址', model: '模型名称', dimensions: '向量维度',
+      enabled: '启用向量检索', baseUrl: 'API 地址', model: '模型名称', modelAliases: '响应模型别名（逗号分隔）', dimensions: '向量维度',
       dimensionsHint: '留空使用服务默认值', key: 'API Key', keyHint: '留空保留已保存的密钥',
       save: '保存', saving: '正在保存…', saved: '已保存，下次检索和整理使用新配置。',
       conflict: '保存未被接受，可能已被其他页面修改。草稿已保留，请重新载入后再试。',
@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       pending: 'Conversation awaiting processing', ready: 'No conversation awaiting processing', review: 'Open memory console',
       maintain: 'Process now', working: 'Working…', failed: 'The operation failed. Please retry.',
       embedding: 'Embedding model', scope: 'These settings apply to this DSH profile. Each conversation retains its own memory.',
-      enabled: 'Enable vector search', baseUrl: 'API URL', model: 'Model name', dimensions: 'Vector dimensions',
+      enabled: 'Enable vector search', baseUrl: 'API URL', model: 'Model name', modelAliases: 'Response model aliases (comma-separated)', dimensions: 'Vector dimensions',
       dimensionsHint: 'Leave blank for the service default', key: 'API key', keyHint: 'Leave blank to keep the saved key',
       save: 'Save', saving: 'Saving…', saved: 'Saved. New settings apply to the next search and processing run.',
       conflict: 'The save was refused, possibly due to another edit. Your draft is retained; reload before retrying.',
@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
       compactionBatchHint: '留空按压缩模型的可用上下文分批，预留提示词和输出空间；也可填写不小于 4000 的字符上限。独立分段并行摘要，再按原顺序合并；最近原文仍由 DSH 决定。',
       controlInvalid: '请检查每日调用上限（0 或正整数）、时区、时段（如 22:00-08:00）、字符上限（留空或不小于 4000）和并发数（1–8）。', controlsSaved: '已保存，运行设置立即生效。',
       nativePersona: 'DSH 当前人设', nativeSystem: '查看 DSH 当前完整系统提示词', emptyPersona: 'DSH 未配置独立人设。',
-      nativeCompaction: 'DSH 压缩模板', nativeReference: '官方参考模板 · 0.2.1-rc.3', nativeCaptured: '本会话最近使用的原始模板',
+      nativeCompaction: 'DSH 压缩模板', nativeReference: '官方参考模板 · 0.3.0-rc.1', nativeCaptured: '本会话最近使用的原始模板',
       waitingOffPeak: '等待波谷时段', manualPending: '等待手动整理',
       compactSummarizing: '分段摘要', compactMerging: '合并摘要', compactCompleted: '压缩完成', compactFailed: '压缩未完成，原文已保留',
     });
@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       compactionBatchHint: 'Leave blank to batch within the compaction model’s context, reserving space for instructions and output, or enter a character cap of at least 4,000. Summarize independent batches concurrently, then merge in order. DSH controls the retained original text.',
       controlInvalid: 'Check the daily call limit (0 or a positive integer), time zone, windows (e.g. 22:00-08:00), optional character cap (at least 4,000), and concurrency (1–8).', controlsSaved: 'Saved. Operation settings apply immediately.',
       nativePersona: 'Current DSH persona', nativeSystem: 'View the current complete DSH system prompt', emptyPersona: 'DSH has no separate persona.',
-      nativeCompaction: 'DSH compaction template', nativeReference: 'Official reference · 0.2.1-rc.3', nativeCaptured: 'Original template last used in this conversation',
+      nativeCompaction: 'DSH compaction template', nativeReference: 'Official reference · 0.3.0-rc.1', nativeCaptured: 'Original template last used in this conversation',
       waitingOffPeak: 'Waiting for an off-peak window', manualPending: 'Waiting for manual processing',
       compactSummarizing: 'Summarizing batches', compactMerging: 'Merging summaries', compactCompleted: 'Compaction complete', compactFailed: 'Compaction failed; original history retained',
     });
@@ -182,6 +182,7 @@ window.__ModuleLoader__.load({
     function draftOf(snapshot) {
       const value = snapshot.value?.embedding;
       return { enabled: Boolean(value && value.enabled !== false), baseUrl: value?.baseUrl || '', model: value?.model || '',
+        modelAliases: (value?.modelAliases || []).join(', '),
         dimensions: value?.dimensions ? String(value.dimensions) : '', apiKey: '' };
     }
 
@@ -216,6 +217,7 @@ window.__ModuleLoader__.load({
         else {
           operations = snapshot.value?.embedding ? [] : [{ op: 'set', path: ['embedding'], value: {} }];
           for (const [key, value] of Object.entries({ enabled: true, baseUrl: draft.baseUrl.trim(), model: draft.model.trim(),
+            modelAliases: draft.modelAliases.split(/[,，]/u).map(alias => alias.trim()).filter(Boolean),
             dimensions: draft.dimensions ? Number(draft.dimensions) : undefined })) {
             operations.push(value === undefined ? { op: 'unset', path: ['embedding', key] } : { op: 'set', path: ['embedding', key], value });
           }
@@ -241,7 +243,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'suzu-check' }, h('input', { type: 'checkbox', checked: draft.enabled,
             onChange: event => change('enabled', event.target.checked) }), t('enabled')),
           field('baseUrl', 'baseUrl', { type: 'url', autoComplete: 'url', placeholder: 'https://…/v1' }),
-          field('model', 'model'), field('dimensions', 'dimensions', { inputMode: 'numeric', placeholder: t('dimensionsHint') }),
+          field('model', 'model'), field('modelAliases', 'modelAliases'), field('dimensions', 'dimensions', { inputMode: 'numeric', placeholder: t('dimensionsHint') }),
           field('apiKey', 'key', { type: 'password', autoComplete: 'new-password', placeholder: t('keyHint') }),
           h('div', { className: 'suzu-memory-actions' },
             h('button', { type: 'submit', disabled: !dirty || saving }, t(saving ? 'saving' : 'save')),

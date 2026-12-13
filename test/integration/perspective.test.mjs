@@ -2,19 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createMemoryService } from '@suzu-memory/service';
 import * as plugin from '../../src/index.mjs';
 import { sessionMemoryId, sourceScope } from '../../src/events.mjs';
-import { host, config, user, assistant, enableConversation } from '../helpers.mjs';
+import { executeTool, host, config, user, assistant, enableConversation } from '../helpers.mjs';
 
 test('DSH memory tool preserves speaker attribution for model-authored queries', async t => {
   const { ctx } = await host(t);
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   const settings = config({ memoryOwner: 'Suzu', userName: 'Rin', consoleEnabled: false });
   const fiber = ctx.plugin(plugin, settings);
   await fiber;
@@ -43,17 +41,21 @@ test('DSH memory tool preserves speaker attribution for model-authored queries',
       ['Suzu喜欢吃火锅吗', 'agent'],
     ]) await t.test(query, async () => {
       value.append('turn/start', { turn: sequence + 2 });
-      const result = await ctx.tools.execute({ callId: ToolCallId(`perspective-${++sequence}`),
+      const result = await executeTool(ctx, { callId: ToolCallId(`perspective-${++sequence}`),
         name: 'suzu_memory_search', arguments: { query }, agent: handle.agent, signal: new AbortController().signal });
       assert.equal(result.isError, false, JSON.stringify(result));
       const text = result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+      const { people } = JSON.parse(text.split('\n\n').at(-1));
       assert.match(text, /^记忆编号：/u);
       const recordIds = [...text.matchAll(/^记忆编号：(.*)$/gmu)].map(match => match[1]);
       assert.equal(new Set(recordIds).size,recordIds.length);
       for (const [holder, name] of [['user', 'Rin'], ['agent', 'Suzu']]) {
         const phrase = holder === 'user' ? 'I like hotpot.' : 'I dislike hotpot.';
         const evidence = text.split('\n\n').find(block => block.includes(phrase));
-        if (evidence) assert.match(evidence, new RegExp('\\] ' + name + '：'));
+        if (evidence) {
+          const [, ref] = evidence.match(/⟦(P\d+)⟧：/u);
+          assert.ok(people[ref].includes(name), text);
+        }
       }
       const sourcePhrase = role === "user" ? "I like hotpot." : "I dislike hotpot.";
       assert.equal(text.split(sourcePhrase).length - 1, 1, `Expected ${sourcePhrase} once in:\n${text}`);
@@ -76,7 +78,7 @@ test('DSH memory tool preserves speaker attribution for model-authored queries',
           repository.linkSource(id, sources[role], 'supports');
         }
       });
-      const result = await ctx.tools.execute({ callId: ToolCallId('structured-preference'),
+      const result = await executeTool(ctx, { callId: ToolCallId('structured-preference'),
         name: 'suzu_memory_search', arguments: { query: 'Rin喜欢吃火锅吗' }, agent: handle.agent, signal: new AbortController().signal });
       assert.equal(result.isError, false, JSON.stringify(result));
       const text = result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -89,7 +91,7 @@ test('DSH memory tool preserves speaker attribution for model-authored queries',
       const content='远山露营经历。'+ '路途中记录了沿途的风景和行程细节。'.repeat(120)+'最后确认：露营地点是青石湖。';
       user(value,content,++sequence + 1);assistant(value,'记住了。',sequence + 1);
       await memory.processPendingEvents({sourceScope:sourceScope(value),generator:async()=>({output:{memories:[]}})});
-      const result=await ctx.tools.execute({callId:ToolCallId('long-evidence'),name:'suzu_memory_search',arguments:{query:'远山露营经历'},
+      const result=await executeTool(ctx, {callId:ToolCallId('long-evidence'),name:'suzu_memory_search',arguments:{query:'远山露营经历'},
         agent:handle.agent,signal:new AbortController().signal});
       assert.equal(result.isError,false,JSON.stringify(result));
       const text=result.content.filter(block=>block.type==='text').map(block=>block.text).join('\n');
@@ -104,9 +106,8 @@ test('DSH memory tool preserves speaker attribution for model-authored queries',
 
 test('DSH shares concurrent recall, delivers evidence once per turn, and resets for the next turn', async t => {
   const { ctx, adapter } = await host(t);
-  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   const settings = config({ memoryOwner: 'Suzu', userName: 'Lin', consoleEnabled: false });
   const fiber = ctx.plugin(plugin, settings); await fiber;
   const handle = await ctx.agentLoop.createAgent(ctx, { sessionId: SessionId('recall-session'),
@@ -123,7 +124,7 @@ test('DSH shares concurrent recall, delivers evidence once per turn, and resets 
     prototype.search = function(query, options) { reads.push(options); return original.call(this, query, options); };
     let call = 0;
     const execute = async () => {
-      const result = await ctx.tools.execute({ callId: ToolCallId(`shared-${++call}`), name: 'suzu_memory_search',
+      const result = await executeTool(ctx, { callId: ToolCallId(`shared-${++call}`), name: 'suzu_memory_search',
         arguments: { query: '山谷博物馆' }, agent: handle.agent, signal: new AbortController().signal });
       assert.equal(result.isError, false, JSON.stringify(result));
       return result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');

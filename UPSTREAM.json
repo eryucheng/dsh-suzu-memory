@@ -1,13 +1,13 @@
 {
   "memory": {
     "repository": "https://github.com/eryucheng/suzu-memory",
-    "commit": "0eb57c2aa24792588357ff64ea51b49520f12c70",
+    "commit": "19cbd1d65b2e3abc7c73ec4b50a6d55490083bce",
     "directory": "vendor/suzu-memory",
     "license": "Apache-2.0"
   },
   "dsh": {
     "repository": "https://github.com/deepseek-ai/deepseek-harness",
-    "commit": "1f81c047fc48fa190a683e469daa699857e9afe8",
-    "version": "0.2.1-rc.3"
+    "commit": "bb6cdc38265d7e445b9ae6e18ff025cc918a9b87",
+    "version": "0.3.0-rc.1"
   }
 }

@@ -128,6 +128,9 @@ test('model groups share stable short IDs with source and world restricted names
   assert.deepEqual(codec.forGroup('second').people, { P2: ['用户', '匿名用户'] });
   assert.deepEqual(codec.forGroup('story').people, { P3: ['人物'] });
   const scoped = codec.forGroup('first');
+  assert.equal(scoped.renderEvidence(typed('one')), '苏洛带来了胶卷');
+  assert.equal(codec.forGroup('second').renderEvidence(typed('two')), '匿名用户带来了胶卷');
+  assert.throws(() => scoped.renderEvidence(typed('character')), /model group/);
   assert.deepEqual(scoped.encodeFields({ actor: 'one', content: typed('one'), ordinary: 'P2' },
     { entityFields: ['actor'], textFields: ['content'] }), { actor: 'P1', content: '⟦P1⟧带来了胶卷', ordinary: 'P2' });
   assert.throws(() => scoped.decodeText('⟦P2⟧'), /model group/);
@@ -156,6 +159,9 @@ test('a grouped request exposes only names visible at every group cutoff and sou
   assert.deepEqual(codec.forGroup('current').people.P1, ['用户', '新名字']);
   assert.deepEqual(codec.forGroup('past').people.P1, ['用户', '读者']);
   assert.deepEqual(codec.forGroup('hidden').people.P1, ['用户', '读者']);
+  assert.equal(codec.forGroup('current').renderEvidence(typed('owner')), '新名字带来了胶卷');
+  assert.equal(codec.forGroup('past').renderEvidence(typed('owner')), '读者带来了胶卷');
+  assert.equal(codec.forGroup('hidden').renderEvidence(typed('owner')), '读者带来了胶卷');
   assert.deepEqual(codec.people.P1, ['用户']);
   const wider = { sourceIds: new Set([source.id]), allows: row => row.id === memory.id };
   const narrowed = createPersonModelCodec({ repository, agentId, sourceView: restricted, groups: [{ ...current, entityIds: ['owner'], sourceView: wider }] });
@@ -192,7 +198,7 @@ test('proposal withdrawal restores the exact typed summary without changing late
     content: typed('alice'), memberIds: ['one', 'two'] });
   const memoryId = created.result_memory_id;
   const append = id => proposeMemoryStructure(repository, { agentId, kind: 'episode', operation: 'attach', targetMemoryId: memoryId,
-    title: '出门', content: typed('belle'), memberIds: [id], summaryGenerated: true });
+    title: '出门', content: typed('belle'), memberIds: [id] });
   const second = append('three');
   assert.deepEqual(repository.readMemoryPersonText(memoryId, 'content'), typed('belle'));
   resolveMemoryStructureProposal(repository, { agentId, proposalId: second.id, action: 'dismiss' });
@@ -296,4 +302,26 @@ test('a closed chain of affirmed same-person observations keeps all request refe
   assert.equal(listPersonFacts(repository, agentId).filter(fact => fact.fact_kind === 'same_person').length, 3);
   assert.deepEqual(codec.relationships, [['P2', 'same_person', 'P1'], ['P3', 'same_person', 'P1']]);
   assert.deepEqual(['P1', 'P2', 'P3'].map(codec.decodeEntity), ['甲', '乙', '丙']);
+});
+
+test('decodePersonText decodes non-person E declarations without spans while keeping undeclared E tokens literal', () => {
+  const declarations = new Map([
+    ['E1', { ref: 'E1', name: '小林', entityId: 'person-lin' }],
+    ['E4', { ref: 'E4', name: '小橘' }],
+    ['E5', { ref: 'E5', name: '清溪茶馆' }],
+  ]);
+  const entity = ref => ref === 'P2' ? 'user-1' : null;
+  const decoded = decodePersonText(
+    String.raw`⟦P2⟧和⟦E1⟧带⟦E4⟧去⟦E5⟧，纸上写着 \⟦E4\⟧、⟦E99⟧ 和 ⟦E0⟧。`,
+    entity,
+    () => '用户',
+    ref => declarations.get(ref),
+  );
+  assert.equal(decoded.text, '用户和小林带小橘去清溪茶馆，纸上写着 ⟦E4⟧、⟦E99⟧ 和 ⟦E0⟧。');
+  assert.deepEqual(decoded.personSpans, [
+    { start_utf16: 0, end_utf16: 2, entity_id: 'user-1' },
+    { start_utf16: 3, end_utf16: 5, entity_id: 'person-lin' },
+  ]);
+  assert.throws(() => decodePersonText('⟦E2⟧', entity, () => '用户', () => ({ name: '空标识', entityId: '' })), /Unassigned person reference: E2/);
+  assert.throws(() => decodePersonText('⟦E3⟧', entity, () => '用户', () => ({ name: '   ' })), /nonempty readable labels/);
 });

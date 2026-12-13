@@ -1,0 +1,14 @@
+{
+  "name": "@suzu-memory/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./index.mjs",
+    "./projection-reader": "./projection-reader.mjs"
+  },
+  "dependencies": {
+    "@suzu-memory/upstream-core": "file:../../vendor/suzu-memory/packages/core"
+  }
+}

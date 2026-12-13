@@ -8,7 +8,6 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright-core';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import Projection from '@deepseek-ai/dsh-session-projection';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createMemoryService } from '@suzu-memory/service';
 import * as plugin from '../../src/index.mjs';
@@ -26,7 +25,7 @@ test('settings clicks persist per conversation; paused memory still supports gra
   const { ctx, adapter } = await host(t, () => { throw new Error('Browsing must not call a model.'); });
   const settings = config();
   let snapshot = { value: { ...settings }, status: 'ready', writable: true, revision: 0 };
-  await ctx.plugin(Projection); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, {});
   await ctx.plugin({ inject: plugin.inject, apply(child) {
     return plugin.apply(child, { ...settings, enabled: { get: () => snapshot.value.enabled !== false } });
   } });
@@ -82,8 +81,13 @@ test('settings clicks persist per conversation; paused memory still supports gra
         if (value.revision !== snapshot.revision) { json({ accepted: false }); return; }
         const next = structuredClone(snapshot.value);
         for (const operation of value.operations) {
-          assert.equal(operation.op, 'set'); assert.equal(operation.path.length, 1);
-          next[operation.path[0]] = operation.value;
+          const [field, key] = operation.path;
+          assert.equal(operation.op, 'set');
+          if (key === undefined) next[field] = operation.value;
+          else {
+            assert.equal(field, 'embedding');
+            next.embedding[key] = operation.value;
+          }
         }
         snapshot = { ...snapshot, value: resolveConfig(next), revision: snapshot.revision + 1 };
         ctx.emit('loader/volatile-update'); json({ accepted: true, snapshot }); return;
@@ -143,6 +147,15 @@ test('settings clicks persist per conversation; paused memory still supports gra
     await conversation.selectOption('browser-museum');
     await persona.getByRole('textbox', { name: /^人设内容/u }).waitFor();
     assert.equal(await persona.getByRole('textbox', { name: /^人设内容/u }).inputValue(), 'A calm museum guide.');
+    const embedding = page.getByRole('heading', { name: 'Embedding 向量模型' }).locator('..');
+    await embedding.getByRole('checkbox').check();
+    await embedding.getByLabel('API 地址').fill('https://embedding.invalid/v1');
+    await embedding.getByLabel('模型名称').fill('stable');
+    await embedding.getByLabel('响应模型别名').fill('channel, mirror');
+    await embedding.getByLabel('向量维度').fill('2');
+    await embedding.getByRole('button', { name: '保存', exact: true }).click();
+    await embedding.getByRole('status').waitFor();
+    assert.deepEqual(snapshot.value.embedding.modelAliases, ['channel', 'mirror']);
     const controls = page.getByRole('heading', { name: '运行与费用', exact: true }).locator('..');
     for (const enabled of [false, true, false]) {
       await master.setChecked(enabled);

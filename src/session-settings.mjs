@@ -20,7 +20,7 @@ const EMPTY = Object.freeze({ version: 1, revision: 0, memoryEnabled: false, per
   compactionMode: 'dsh', compactionPrompt: '' });
 const MAX_PROMPT_LENGTH = 32000;
 const NATIVE_VIEW = Symbol('native-prompt-view');
-const OFFICIAL_COMPACTION_REFERENCE = readFileSync(new URL('./prompts/dsh-compaction-rc3.txt', import.meta.url), 'utf8').trim();
+const OFFICIAL_COMPACTION_REFERENCE = readFileSync(new URL('./prompts/dsh-compaction-0.3.0-rc.1.txt', import.meta.url), 'utf8').trim();
 
 export function validatePromptSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -80,7 +80,7 @@ export class SessionSettings extends Service {
       persona: renderPrompt({ ...assembly, sections: personaSections }),
       systemPrompt: renderPrompt(assembly),
       compaction: this.nativeCompaction.get(agent.session.id) || OFFICIAL_COMPACTION_REFERENCE,
-      compactionSource: this.nativeCompaction.has(agent.session.id) ? 'session' : '0.2.1-rc.3',
+      compactionSource: this.nativeCompaction.has(agent.session.id) ? 'session' : '0.3.0-rc.1',
     };
   }
 

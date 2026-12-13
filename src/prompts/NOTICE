@@ -1,5 +1,5 @@
-dsh-compaction-rc3.txt is the reference prompt from DeepSeek Harness 0.2.1-rc.3.
-Source: https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/compaction/compaction-basic/src/summarizer.ts
+dsh-compaction-0.3.0-rc.1.txt is the reference prompt from DeepSeek Harness 0.3.0-rc.1.
+Source: https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/compaction/compaction-basic/src/summarizer.ts
 
 MIT License
 

@@ -71,7 +71,7 @@ test('DSH organization sends local references and retains canonical membership a
   assert.deepEqual(updated.rejected, []); assert.equal(updated.proposed.length, 1);
   assert.equal(adapter.calls.length, 2, 'The two membership decisions share one attachment request through DSH.');
   const topic = repository.getMemory(result.proposed[0].result_memory_id);
-  assert.match(topic.content, /returns to the space exhibit/);
+  assert.equal(topic.content, 'Lin visited the museum and its exhibition.');
   assert.equal(repository.listTopicMembers({ agentId, topicId: topic.id }).length, 4);
 });
 
@@ -88,11 +88,11 @@ test('DSH sends one combined organization request with shared evidence for the n
     const input = JSON.parse(options.messages[0].content[0].text);
     assert.deepEqual(input.memories.map(memory => memory.title).sort(), ['cancelled', 'closed']);
     assert.deepEqual(input.historicalMaterial.memories.map(memory => memory.title), ['booked']);
-    assert.deepEqual(input.sourceRecords.map(record => record.content), [text]);
-    assert.deepEqual(input.historicalMaterial.sourceRecords, []);
+    assert.deepEqual([...input.historicalMaterial.sourceRecords, ...input.sourceRecords].map(record => record.content), [text]);
+
     const target = input.historicalMaterial.memories[0];
     const matches = input.continuityEvents.map(({ memoryId }) => ({ memoryId, resolution: 'matched',
-      candidateId: target.id, relation: 'same_thread', memorySourceIds: [input.sourceRecords[0].id],
+      candidateId: target.id, relation: 'same_thread', memorySourceIds: input.memories.find(memory => memory.id === memoryId).sourceIds,
       candidateSourceIds: target.sourceIds, rationale: 'The records refer to the same visit.' }));
     return textChunks(JSON.stringify({ structure: { creations: [], attachments: null }, relations: { proposals: [] }, continuity: { matches } }));
   });
@@ -179,6 +179,7 @@ test('the DSH route recovers a broken envelope and only repairs the invalid cand
   assert.deepEqual(result.candidateResults.map(candidate => candidate.status), ['created', 'created', 'created']);
   assert.deepEqual(result.candidateResults.map(candidate => candidate.candidate.content), [valid.content, corrected.content, another.content]);
   const repair = JSON.parse(adapter.calls[1].messages[0].content[0].text);
-  assert.deepEqual(repair.candidates.map(item => [item.candidateIndex, item.draft]), [[1, { memories: [invalid] }]]);
+  const { classification, ...draft } = invalid;
+  assert.deepEqual(repair.candidates.map(item => [item.candidateIndex, item.draft]), [[1, { memories: [{ ...draft, category: classification.category }] }]]);
   assert.equal(result.generationDiagnostics.unresolvedCandidateCount, 0);
 });

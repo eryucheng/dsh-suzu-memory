@@ -5,7 +5,8 @@ import { libraryExists } from './library-storage.mjs';
 import { SessionSettings, CHAT_COMPACTION_PROMPT } from './session-settings.mjs';
 import { installCompactionPrompts } from './compaction.mjs';
 import { liveValue } from './schedule.mjs';
-import { createMemorySearchSession, MEMORY_SEARCH_TOOL } from './memory.mjs';
+import { MEMORY_SEARCH_TOOL } from './memory.mjs';
+import { createDshSearchSession } from './recall-projection.mjs';
 
 export { Config } from './config.mjs';
 export const name = 'suzu-memory';
@@ -113,7 +114,9 @@ export function apply(ctx, input) {
       if (recall?.entry !== entry || recall.activation !== entry.activation || recall.control !== runtime.controlSignal) {
         closeRecall(entry.session.id);
         recall = { entry, activation: entry.activation, control: runtime.controlSignal,
-          session: createMemorySearchSession({ memory: {
+          session: createDshSearchSession({ memory: {
+            agentId: entry.identity.agentId,
+            withRepository: (...args) => entry.memory.withRepository(...args),
             get defaults() { return entry.memory.defaults; }, search: (...args) => entry.memory.search(...args),
           }, maximumSearches: Infinity,
             signal: AbortSignal.any([entry.controller.signal, entry.activation.signal, runtime.controlSignal.signal]),

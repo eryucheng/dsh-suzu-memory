@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-
 import {
   applyAutomaticReportedState,
+  canonicalHash,
   materializeReportedStateProposal,
   MEMORY_STATE_FAMILIES,
   REPORTED_STATE_PROPOSAL_ACTIONS,
@@ -9,20 +8,6 @@ import {
 
 function clean(value) {
   return String(value ?? "").trim();
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]),
-  );
-}
-
-function hash(value) {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalValue(value)))
-    .digest("hex");
 }
 
 export function proposeReportedStateFromReview({
@@ -43,8 +28,11 @@ export function proposeReportedStateFromReview({
       proposal: null,
     };
   }
-  if (reviewResult.automaticStateWriteAllowed !== false) {
-    throw new Error("Reported state review must explicitly forbid automatic state writes.");
+  // Legacy reviews explicitly forbade direct writes. Only persistence may apply a validated proposal.
+  const legacy = reviewResult.automaticStateWriteAllowed;
+  const proposalOnly = reviewResult.stage === 'proposal' || (reviewResult.stage === undefined && legacy === false);
+  if (!proposalOnly || (legacy !== undefined && legacy !== false)) {
+    throw new Error("Reported state persistence requires a proposal-only review.");
   }
   const snapshot = reviewResult.snapshot;
   const target = snapshot?.target;
@@ -87,7 +75,7 @@ export function proposeReportedStateFromReview({
   }
   const normalizedReviewVersion = clean(reviewVersion);
   if (!normalizedReviewVersion) throw new Error("Reported state review version is required.");
-  const inputHash = hash({
+  const inputHash = canonicalHash({
     reviewVersion: normalizedReviewVersion,
     status: reviewResult.status,
     representationLayer,

@@ -113,7 +113,8 @@ export class DshMemoryRuntime {
       return method(text, routed);
     };
     const embedding = Object.assign((text, options) => invoke(provider, text, options), {
-      model: provider.model, dimensions: provider.dimensions,
+      model: provider.model, modelAliases: provider.modelAliases, describeRequest: provider.describeRequest,
+      dimensions: provider.dimensions,
       [RAW_EMBEDDING]: provider,
       embedMany: (texts, options) => invoke(provider.embedMany, texts, options),
     });
@@ -415,7 +416,7 @@ export class DshMemoryRuntime {
       const controller = this.ctx.get('sessionController');
       const rows = controller ? (await controller.list({}, this.controlLifetime.signal)).items
         : this.ctx.sessions.list().map(session => ({ sessionId: session.id,
-          projections: this.ctx.get('sessionProjections')?.cachedSnapshot(session) }));
+          projections: this.ctx.get('sessionProjections')?.getProjections(session, ['title']) }));
       return rows.map(row => ({ id: row.sessionId, title: row.projections?.values?.title || row.sessionId }));
     })().finally(() => { this.conversationListing = null; });
     return this.conversationListing;

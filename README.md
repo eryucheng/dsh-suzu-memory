@@ -9,9 +9,9 @@
   <a href="#记忆效果"><img src="https://img.shields.io/badge/LoCoMo-92.53%25-9365cb?style=for-the-badge" alt="LoCoMo 勘误版准确率 92.53%"></a>
   <a href="#记忆效果"><img src="https://img.shields.io/badge/%E5%A4%A7%E8%82%A5%E9%B1%BC_v1-96.50%25-b07fd8?style=for-the-badge" alt="大肥鱼 v1 准确率 96.50%"></a>
   <a href="https://github.com/eryucheng/dsh-suzu-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eryucheng/dsh-suzu-memory/ci.yml?branch=main&amp;style=for-the-badge&amp;label=CI&amp;logo=github" alt="CI 构建状态"></a>
-  <a href="https://github.com/eryucheng/dsh-suzu-memory/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.0-9365cb?style=for-the-badge" alt="版本 1.0.0"></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.2.1--rc.3-4d6bfe?style=for-the-badge" alt="适配 DSH 0.2.1-rc.3"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/Node.js-22.19%2B_%7C_24%2B-5fa04e?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js 22.19+ 或 24+"></a>
+  <a href="https://github.com/eryucheng/dsh-suzu-memory/releases/latest"><img src="https://img.shields.io/badge/release-v2.0.0-9365cb?style=for-the-badge" alt="版本 2.0.0"></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-4d6bfe?style=for-the-badge" alt="适配 DSH 0.3.0-rc.1"></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/Node.js-24.22.3_%7C_26.13.1%2B-5fa04e?style=for-the-badge&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js ^24.22.3 或 >=26.13.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-777bc4?style=for-the-badge" alt="Apache License 2.0"></a>
 </p>
 
@@ -127,17 +127,17 @@
 
 | 项目 | 版本要求 |
 | --- | --- |
-| 插件版本 | `1.0.0` |
-| DeepSeek Harness | `>=0.2.1-rc.2 <0.3.0-0`（开发与测试使用 `0.2.1-rc.3`） |
-| Node.js | `^22.19.0` 或 `>=24.0.0`（桌面版使用 DSH 自带运行时，无需另装） |
+| 插件版本 | `2.0.0` |
+| DeepSeek Harness | `0.3.0-rc.1`（使用新版会话存储与工具注册表，不兼容 0.2.x） |
+| Node.js | `^24.22.3` 或 `>=26.13.1`（桌面版使用 DSH 自带运行时，无需另装） |
 
 ### 安装与开启
 
-1. 从 [Releases](https://github.com/eryucheng/dsh-suzu-memory/releases/latest) 下载 `dsh-suzu-memory-1.0.0.tgz`，**保持 `.tgz` 格式，不要解压**。
+1. 从 [Releases](https://github.com/eryucheng/dsh-suzu-memory/releases/latest) 下载 `dsh-suzu-memory-2.0.0.tgz`，**保持 `.tgz` 格式，不要解压**。
 2. 打开 DSH 的「插件」页面，选择「添加插件 → 安装第三方插件」。
 3. 在「包名或地址」中填入安装包的**绝对路径**（不加引号），例如：
    ```text
-   D:/Downloads/dsh-suzu-memory-1.0.0.tgz
+   D:/Downloads/dsh-suzu-memory-2.0.0.tgz
    ```
    也可以直接填写 npm 包名 `dsh-suzu-memory`，或 Release 页中 `.tgz` 的下载链接。安装包已打包 Memory 核心；请不要填写 Git 仓库地址，直接从 Git 安装会因无法解析内部依赖而失败。
 4. 完成安装并确认 `dsh-suzu-memory` 已启用；若 DSH 提示重启，重启一次即可。
@@ -155,10 +155,10 @@
 Web 部署时，填写的安装包路径必须是 **DSH 服务所在机器**上的文件路径。也可以用命令行安装到 Web profile：
 
 ```powershell
-dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
+dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-2.0.0.tgz"
 ```
 
-桌面版建议通过插件页面安装。如需用命令行管理桌面版插件，请使用桌面版安装目录下 `resources/runtime/cli/bin/` 自带的 `dsh`（Windows 上是 `dsh.cmd`），用法见 [DSH 桌面版命令行说明](https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/apps/desktop/README.md#bundled-command-runtime)。通过 npm 全局安装的 `dsh` 无法管理桌面版 profile。
+桌面版建议通过插件页面安装。如需用命令行管理桌面版插件，请使用桌面版安装目录下 `resources/runtime/cli/bin/` 自带的 `dsh`（Windows 上是 `dsh.cmd`），用法见 [DSH 桌面版命令行说明](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/apps/desktop/README.md#bundled-command-runtime)。通过 npm 全局安装的 `dsh` 无法管理桌面版 profile。
 
 </details>
 
@@ -233,7 +233,7 @@ dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 | [多路检索与证据展开](https://github.com/eryucheng/suzu-memory#多路检索与证据展开) | `suzu_memory_search` 背后的多路召回与预筛机制 |
 | [听得懂时间](https://github.com/eryucheng/suzu-memory#听得懂时间) | 中英文时间表达解析与排序窗口 |
 | [状态演化与来源追溯](https://github.com/eryucheng/suzu-memory#状态演化与来源追溯) | 状态更新历史、事件接续与正反证据绑定 |
-| [数据库迁移与兼容性](https://github.com/eryucheng/suzu-memory#数据库迁移与兼容性) | SQLite v51 基线与 v52–v74 增量迁移策略 |
+| [数据库迁移与兼容性](https://github.com/eryucheng/suzu-memory#数据库迁移与兼容性) | SQLite v51 基线与 v52–v76 增量迁移策略 |
 
 </details>
 
@@ -290,7 +290,7 @@ dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 ### 会话人设与压缩提示词
 
 - **会话人设**：可在「沿用 DSH 人设」（默认）与「使用本会话人设」之间切换，保存后从下一次模型请求生效。插件只替换 DSH 原生人设槽位，其他系统提示词保持不变；若会话预设提供了完整系统提示词，仍以该完整提示词优先。设置页可展开查看当前 DSH 原生人设与完整系统提示词，方便基于原文微调。
-- **压缩提示词**：支持「沿用 DSH 原模板」（默认）、「聊天模板」和「自定义」。页面会展示本会话的原始压缩模板以便对照（尚未压缩过时显示带版本标记的官方 `0.2.1-rc.3` 参考模板，压缩过之后显示本会话实际模板）。
+- **压缩提示词**：支持「沿用 DSH 原模板」（默认）、「聊天模板」和「自定义」。页面会展示本会话的原始压缩模板以便对照（尚未压缩过时显示带版本标记的官方 `0.3.0-rc.1` 参考模板，压缩过之后显示本会话实际模板）。
 - **自动分段压缩**（默认开启）：当待压缩历史超过压缩模型可用容量时（按 DSH token 估算，扣除系统提示词、压缩指令、输出额度并预留 10% 余量），插件会自动拆分并并发摘要（默认并发 3，可调 1–8），再按原顺序合并。估算放得进单次请求时仍沿用原请求；也可在「运行与费用」中手动指定每段原文字符上限（不小于 4,000，留空为自动）或关闭分段。若模型未提供 `contextWindow`，请配置模型容量或填写字符上限。同次压缩若触发服务商上下文超限，只会继续拆小失败分段并保留已完成结果；其他错误或输出不完整会中止请求并保留原上下文。
 
 <details>
@@ -323,6 +323,7 @@ dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 | --- | --- |
 | API 地址 | Embedding 服务的 HTTP(S) 基础地址 |
 | 模型名称 | Embedding 模型的准确名称 |
+| 响应模型别名 | 可选，用逗号分隔服务返回的同一模型的其他名称；请求和索引仍使用配置的模型名称 |
 | 向量维度 | 可留空使用服务默认值；填写时须为模型支持的正整数 |
 | API Key | 服务密钥；修改其他字段时留空会保留已保存密钥 |
 
@@ -338,10 +339,10 @@ dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 
 ### SQLite 数据库与迁移基线
 
-每个开启记忆的会话使用独立的本地 SQLite 数据库，当前 schema 为 **v74**，打开时自动完成增量迁移：
+每个开启记忆的会话使用独立的本地 SQLite 数据库，当前 schema 为 **v76**。从 v74 升级会合并历史重复人物实体，并更新检索上下文的长度约束：
 
-- **基线与增量**：v1–v51 的历史迁移已合并压扁为基线 [`schema-baseline-v51.sql`](vendor/suzu-memory/packages/core/src/schema-baseline-v51.sql)，增量迁移覆盖 **v52–v74**（[`schema-migrations-v52-74.mjs`](vendor/suzu-memory/packages/core/src/schema-migrations-v52-74.mjs)）。
-- **升级保护**：v51–v74 的既有记忆库打开即自动升级；低于 v51 的极早历史库会以 `MEMORY_SCHEMA_TOO_OLD` 拒绝并保持原样，高于 v74 的库会以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，避免静默损坏数据。
+- **基线与增量**：v1–v51 的历史迁移已合并压扁为基线 [`schema-baseline-v51.sql`](vendor/suzu-memory/packages/core/src/schema-baseline-v51.sql)，增量迁移覆盖 **v52–v76**（[`schema-migrations-v52-74.mjs`](vendor/suzu-memory/packages/core/src/schema-migrations-v52-74.mjs)）。
+- **升级保护**：v51–v75 的既有记忆库在首次可写打开时自动升级；低于 v51 的极早历史库会以 `MEMORY_SCHEMA_TOO_OLD` 拒绝并保持原样，高于 v76 的库会以 `MEMORY_SCHEMA_TOO_NEW` 拒绝打开，避免静默损坏数据。
 
 ### 更新、卸载与彻底清理
 
@@ -404,6 +405,7 @@ dsh plugin --profile web add "D:/Downloads/dsh-suzu-memory-1.0.0.tgz"
 | `maximumStateRequests` | `10` | `1–100` |
 | `maximumConsolidationRuns` | `3` | `1–20` |
 | `historyBatchSize` | `128` | `1–1000` |
+| `embedding.modelAliases` | `[]` | 同一向量模型在服务响应中的其他名称，不能用于混用不同模型的向量 |
 | `embedding.timeoutMs` | `30000` | `1000–600000` |
 
 在配置文件中配置 Embedding 时，可使用 `embedding.apiKeyEnv` 指定环境变量名，从启动 DSH 的环境中读取密钥，避免把明文密钥写入文件。完整 Schema 定义见 [`src/config.mjs`](src/config.mjs)。
@@ -429,6 +431,8 @@ npx suzu-memory-benchmark --dataset ./dataset.json --config ./memory.json --outp
 
 ### 本地验证与打包
 
+在全新源码目录中，若尚无 `node_modules`，`npm test` 会先按锁文件安装依赖并禁用依赖安装脚本。已有依赖目录不会被覆盖；切换版本后请按下列步骤重新安装。
+
 ```powershell
 npm ci --ignore-scripts
 npm run check
@@ -437,7 +441,7 @@ New-Item -ItemType Directory -Force ./dist
 npm pack --pack-destination ./dist
 ```
 
-执行后会生成 `dist/dsh-suzu-memory-1.0.0.tgz`，按[快速开始](#快速开始)安装即可。测试套件包含基于 DSH 官方运行时的集成测试以及上游核心回归测试，使用受控模型适配器，不需要真实 API Key。
+执行后会生成 `dist/dsh-suzu-memory-2.0.0.tgz`，按[快速开始](#快速开始)安装即可。测试套件包含基于 DSH 官方运行时的集成测试以及上游核心回归测试，使用受控模型适配器，不需要真实 API Key。
 
 ```text
 dsh-suzu-memory/
@@ -457,6 +461,7 @@ dsh-suzu-memory/
 │   ├── client.js            DSH 设置页 UI
 │   ├── memory.mjs           公共引擎导出（dsh-suzu-memory/memory）
 │   └── benchmark*.mjs       独立评测导出与 CLI（suzu-memory-benchmark）
+├── adapters/core/           检索与会话共用的人物批量读取适配层（上游核心以 upstream-core 别名加载）
 ├── vendor/suzu-memory/      Suzu Memory 核心快照（与上游主干一致）
 ├── test/                    单元测试、DSH 集成测试与浏览器设置页测试
 └── UPSTREAM.json            上游仓库与同步提交记录

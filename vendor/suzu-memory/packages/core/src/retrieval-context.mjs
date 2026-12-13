@@ -1,6 +1,7 @@
 import { renderPersonText } from './person-text.mjs';
 import { projectIndexedParticipantText, storedPersonText } from './person-storage.mjs';
 import { createHash } from "node:crypto";
+import { canonicalHash } from './canonical-hash.mjs';
 import { eventCalendarRange, legacyGoalCalendarDate } from './calendar-time.mjs';
 import { executionEventSourceView } from './event-source-execution.mjs';
 import { memoryIdentitySearchLabels } from './search-index.mjs';
@@ -16,14 +17,6 @@ function clean(value) {
 
 function field(memory, snakeName, camelName = snakeName) {
   return memory?.[snakeName] ?? memory?.[camelName] ?? null;
-}
-
-function canonicalJsonValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalJsonValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, canonicalJsonValue(value[key])]),
-  );
 }
 
 export function buildMemoryRetrievalContextSource(memory = {}) {
@@ -60,9 +53,7 @@ export function buildMemoryRetrievalContextSource(memory = {}) {
 export function memoryRetrievalContextSourceHash(memory = {}) {
   const source = buildMemoryRetrievalContextSource(memory);
   if (memory.metadata?.personTextRevision) source.personTextRevision = memory.metadata.personTextRevision;
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalJsonValue(source)))
-    .digest("hex");
+  return canonicalHash(source);
 }
 
 function embeddingTextHash(text) {
@@ -167,4 +158,16 @@ function utteranceRetrievalContext(repository, agentId, memory, sourceView, incl
     queryTerms: [],
     sourceMemoryIds: [...new Set([...utterances.map(node => node.id), memory.id])],
   };
+}
+
+// Only aliases declared by this provider identify the same vector space.
+export function resolveEmbeddingModel(provider, receipt, expected = provider.model) {
+  const declared = clean(provider.model);
+  const label = clean(receipt);
+  const model = clean(expected) || label;
+  if (!model) throw new Error('Embedding 缺少模型身份。');
+  const alias = declared === model && Array.isArray(provider.modelAliases) && provider.modelAliases.includes(label);
+  const mismatch = declared && declared !== model ? declared : label && label !== model && !alias ? label : '';
+  if (mismatch) throw new Error(`Embedding 模型发生变化：预期 ${model}，实际 ${mismatch}。`);
+  return model;
 }

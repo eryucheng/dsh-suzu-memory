@@ -13,7 +13,7 @@ test('memory uses the configured timezone and follows the system when it is omit
   for (const timeZone of ['', 'America/Los_Angeles']) {
     const runtime = new DshMemoryRuntime(ctx, config({ timeZone }), () => true);
     try {
-      const entry = runtime.require(session());
+      const entry = runtime.require(await session(ctx));
       assert.equal(entry.memory.defaults.retrieval.timeZone, timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
     } finally { await runtime.close(); }
   }
@@ -24,7 +24,7 @@ test('committed conversation text keeps host identities and excludes injected co
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true);
   t.after(() => runtime.close());
-  const value = session();
+  const value = await session(ctx);
   user(value, '今天去了灯塔博物馆。');
   assistant(value, '你最喜欢哪个展区？');
   value.append('user/message', createUserMessage({ content: [{ type: 'text', text: '技能注入材料' }], source: { kind: 'skill', summary: 'skill', cause: 'test' } }), { surfaceOp: 'append' });
@@ -56,7 +56,7 @@ test('one manual maintenance continues when consecutive plans change without red
   });
   const runtime = new DshMemoryRuntime(ctx, config({ consoleEnabled: false, maximumConsolidationRuns: 1 }), () => true);
   t.after(() => runtime.close());
-  const value = session();
+  const value = await session(ctx);
   user(value, facts.join(''));
   assistant(value, '记住今天的行程了。');
   const { entry } = runtime.consume(value), { memory } = entry;
@@ -84,7 +84,7 @@ test('resume consumes only the missing suffix and repeated notifications read no
   const { ctx } = await host(t);
   const options = config({ historyBatchSize: 2 });
   let runtime = new DshMemoryRuntime(ctx, options, () => true);
-  const value = session();
+  const value = await session(ctx);
   user(value, '第一条'); assistant(value, '回复一');
   const ranges = [];
   const snapshot = value.snapshotEvents.bind(value);
@@ -108,7 +108,7 @@ test('a new message after a large history reads only its new log range', async t
   const options = config();
   const runtime = new DshMemoryRuntime(ctx, options, () => true);
   t.after(() => runtime.close());
-  const value = session();
+  const value = await session(ctx);
   for (let turn = 1; turn <= 1000; turn++) user(value, `虚构历史 ${turn}`, turn);
   runtime.consume(value);
   const upper = Number(value.seq);
@@ -126,7 +126,7 @@ test('an interrupted acknowledgement can replay the same committed input without
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true);
   t.after(() => runtime.close());
-  const value = session(); user(value, '记住这条经历。');
+  const value = await session(ctx); user(value, '记住这条经历。');
   const entry = runtime.require(value);
   const append = entry.memory.appendEventSources.bind(entry.memory);
   const stub = t.mock.method(entry.memory, 'appendEventSources', input => { append(input); throw new Error('injected lost acknowledgement'); });
@@ -140,7 +140,7 @@ test('real Memory extraction and retrieval use the DSH model bridge', async t =>
   const { ctx, adapter } = await host(t, () => textChunks(JSON.stringify({ memories: [eventCandidate()] })));
   const runtime = new DshMemoryRuntime(ctx, config(), () => true);
   t.after(() => runtime.close());
-  const value = session(); user(value, '今天去了灯塔博物馆。');
+  const value = await session(ctx); user(value, '今天去了灯塔博物馆。');
   const { entry } = runtime.consume(value);
   const processed = await entry.memory.processPendingEvents({ generator: entry.generator, runMaintenance: false, sourceScope: sourceScope(value) });
   assert.equal(processed.status, 'processed');
@@ -155,7 +155,7 @@ test('concurrent maintenance requests reuse one execution and shutdown aborts it
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true);
   t.after(() => runtime.close());
-  const value = session(); user(value, '一个待处理事件');
+  const value = await session(ctx); user(value, '一个待处理事件');
   const entry = runtime.require(value);
   let calls = 0;
   let finished = false;
@@ -176,7 +176,7 @@ test('the shared review console closes its listening socket with the plugin', as
   const { ctx } = await host(t);
   const runtime = new DshMemoryRuntime(ctx, config(), () => true);
   t.after(() => runtime.close());
-  const value = session();
+  const value = await session(ctx);
   user(value, '一条用于审核台维护的虚构消息。');
   const { entry } = runtime.consume(value);
   const address = await runtime.consoleUrl(entry);
@@ -197,7 +197,7 @@ test('the shared review console closes its listening socket with the plugin', as
 test('the workbench switches live and cold libraries without restoring logs or starting model work', async t => {
   const { ctx, adapter } = await host(t, () => textChunks(JSON.stringify({ memories: [eventCandidate()] })));
   const settings = config();
-  const cold = session('saved-conversation');
+  const cold = await session(ctx, 'saved-conversation');
   user(cold, '今天去了灯塔博物馆。');
   const writer = new DshMemoryRuntime(ctx, settings, () => true);
   const { entry } = writer.consume(cold);
@@ -215,7 +215,8 @@ test('the workbench switches live and cold libraries without restoring logs or s
   await writer.close();
   user(cold, '关闭后新增的历史不能因浏览而入库。', 3);
   const history = t.mock.method(cold, 'snapshotEvents', () => { throw new Error('Browsing read the log'); });
-  const live = ctx.sessions.create('current-conversation');
+  const live = await session(ctx, 'current-conversation');
+  t.after(ctx.sessions.enter(live));
   let rows = [
     { sessionId: live.id, projections: { values: { title: '当前会话' } } },
     { sessionId: cold.id, projections: { values: { title: '博物馆旧会话' } } },
@@ -290,7 +291,7 @@ test('live embedding edits preserve each running provider snapshot and apply to 
   });
   const runtime = new DshMemoryRuntime(ctx, settings, () => true);
   t.after(() => runtime.close());
-  const value = session();
+  const value = await session(ctx);
   user(value, '用于配置更新检查的虚构消息。');
   const { entry } = runtime.consume(value);
   const originalOffset = entry.cursor.nextOffset;
