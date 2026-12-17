@@ -1,7 +1,7 @@
 {
   "memory": {
     "repository": "https://github.com/eryucheng/suzu-memory",
-    "commit": "19cbd1d65b2e3abc7c73ec4b50a6d55490083bce",
+    "commit": "2257182b0fe956043a6efabf4fef1b9bf3a6d9f4",
     "directory": "vendor/suzu-memory",
     "license": "Apache-2.0"
   },

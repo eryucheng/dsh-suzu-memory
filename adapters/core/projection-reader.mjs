@@ -91,15 +91,22 @@ export function projectionReader(repository, agentId, entities, cutoffs, sourceV
   }, row => row.entity_id);
   const linked = grouped(candidates, ids => {
     const rows = query(`WITH selected AS (SELECT value AS id FROM json_each(?)), refs AS (
-        SELECT s.entity_id,s.memory_id FROM selected CROSS JOIN memory_person_spans s
-          ON s.agent_id=? AND s.entity_id=selected.id
-        UNION SELECT l.entity_id,l.memory_id FROM selected CROSS JOIN memory_entities l ON l.entity_id=selected.id
-        UNION SELECT b.entity_id,r.memory_id FROM selected CROSS JOIN actor_entity_bindings b
-          ON b.agent_id=? AND b.entity_id=selected.id
+        SELECT s.entity_id, s.memory_id, 1 AS direct, '' AS actor_role, '' AS actor_key
+        FROM selected CROSS JOIN memory_person_spans s ON s.agent_id=? AND s.entity_id=selected.id
+        UNION
+        SELECT l.entity_id, l.memory_id, 1 AS direct, '' AS actor_role, '' AS actor_key
+        FROM selected CROSS JOIN memory_entities l ON l.entity_id=selected.id
+        UNION
+        SELECT b.entity_id, r.memory_id, 0 AS direct, r.actor_role, r.actor_key
+        FROM selected CROSS JOIN actor_entity_bindings b ON b.agent_id=? AND b.entity_id=selected.id
           CROSS JOIN memory_actor_roles r ON r.agent_id=b.agent_id AND r.actor_role=b.actor_role AND r.actor_key=b.actor_key
-      ) SELECT refs.entity_id, m.id FROM refs CROSS JOIN memory_nodes m ON m.id=refs.memory_id
+      ) SELECT refs.entity_id, m.id, (m.kind = 'utterance') AS is_utterance,
+          MAX(refs.direct) AS has_direct,
+          json_group_array(CASE WHEN refs.direct = 0 THEN json_array(refs.actor_role, refs.actor_key) END) AS actor_refs
+        FROM refs CROSS JOIN memory_nodes m ON m.id=refs.memory_id
         WHERE m.agent_id=? AND m.status='active' AND m.layer<>'provisional'
-        ORDER BY refs.entity_id, m.kind='utterance', m.id`, ids, agentId, agentId, agentId);
+        GROUP BY refs.entity_id, m.id
+        ORDER BY refs.entity_id, is_utterance ASC, m.id ASC`, ids, agentId, agentId, agentId);
     return visibleWitnesses(rows, 'id');
   }, row => row.entity_id);
 
@@ -108,6 +115,7 @@ export function projectionReader(repository, agentId, entities, cutoffs, sourceV
       subject_role, subject_key, representation_layer, state_family, temporal_state, state_scope_key,
       valid_from, valid_to, CASE WHEN state_family IN ('identity','relationship') THEN metadata_json
         ELSE json_object('eventSourceErased',json_extract(metadata_json,'$.eventSourceErased'),
+          'eventSource',json(COALESCE(json_extract(metadata_json,'$.eventSource'),json_extract(metadata_json,'$.eventMetadata.eventSource'))),
           'provisional',json_extract(metadata_json,'$.provisional'),
           'stateAnalysisDraft',json_extract(metadata_json,'$.stateAnalysisDraft'),
           'reportedStateSuspendedStatus',json_extract(metadata_json,'$.reportedStateSuspendedStatus'),
@@ -152,8 +160,9 @@ export function projectionReader(repository, agentId, entities, cutoffs, sourceV
       } };
     } else if (text.startsWith('SELECT span.memory_id, span.start_utf16,')) {
       statement = { iterate: (_, id) => spans(id) };
-    } else if (text.startsWith('SELECT DISTINCT memory.id, (memory.kind = \'utterance\') AS is_utterance')) {
-      statement = { iterate: (_, id) => linked(id) };
+    } else if (text.startsWith("SELECT memory.id, (memory.kind = 'utterance') AS is_utterance")) {
+      const excludeUtterances = text.includes("memory.kind<>'utterance'");
+      statement = { iterate: (_, id) => excludeUtterances ? linked(id).filter(row => !row.is_utterance) : linked(id) };
     } else if (text.startsWith('WITH requested AS') && text.includes('SELECT fact.*')) {
       const scopes = new Map();
       // Evaluate every historical cutoff against the same indexed candidates.
@@ -195,7 +204,8 @@ export function projectionReader(repository, agentId, entities, cutoffs, sourceV
       statement = { iterate: (_, id, flag) => evidence[flag](id).map(({ report_id, ...source }) => source) };
     } else if (text.startsWith('SELECT source.*, link.relation,')) {
       const columns = `source.id, source.lifecycle, source.known_at, source.occurred_at, source.recorded_at,
-        source.content, json_object('eventSourceErased',json_extract(source.metadata_json,'$.eventSourceErased')) AS metadata_json`;
+        source.content, json_object('eventSourceErased',json_extract(source.metadata_json,'$.eventSourceErased'),
+          'eventSource',json(COALESCE(json_extract(source.metadata_json,'$.eventSource'),json_extract(source.metadata_json,'$.eventMetadata.eventSource')))) AS metadata_json`;
       const batch = sql.replace('SELECT source.*', 'SELECT link.memory_id AS witness_id, ' + columns)
         .replace('SELECT source.*,', 'SELECT state.id, ' + columns + ',')
         .replace('JOIN memory_edges AS edge', 'JOIN memory_edges AS edge INDEXED BY memory_edges_from')
@@ -222,7 +232,11 @@ export function projectionReader(repository, agentId, entities, cutoffs, sourceV
   }
 
   const reader = Object.assign(Object.create(repository), {
-    database: { prepare },
+    database: {
+      prepare,
+      exec: sql => db.exec(sql),
+      get isTransaction() { return db.isTransaction; },
+    },
     getEntity: (_, id) => entityRows(id)[0],
     getMemory: id => nodes(id)[0],
     getReportedStateProposal: (_, id) => owners(id)[0],
